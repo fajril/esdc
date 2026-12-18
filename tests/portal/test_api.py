@@ -326,7 +326,7 @@ def test_documents_table_empty_when_absent(monkeypatch, tmp_path):
     assert resp.json()["rows"] == []
 
 
-def test_documents_save_updates_entity_fields(monkeypatch, tmp_path):
+def test_documents_save_updates_entity_fields(monkeypatch, tmp_path, local_embeddings):
     client = _client(monkeypatch, tmp_path)
     _seed_documents(["D1"])
     _seed_duckdb_entities(tmp_path, wk_name="Rokan", mirror_doc_ids=["D1"])

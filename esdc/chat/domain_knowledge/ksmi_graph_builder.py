@@ -17,9 +17,26 @@ from typing import Any
 import real_ladybug as lb
 import yaml
 
+from esdc.chat.domain_knowledge.graph_search import GraphSearch, SearchIndex
+
 logger = logging.getLogger(__name__)
 
 _SCHEMA_PATH = Path(__file__).parent / "ksmi_schema.yaml"
+KSMI_INDEXES = {
+    "KSMIEntity": SearchIndex(
+        "entity_fts", ("code", "name", "aliases", "definition", "entity_type")
+    ),
+    "ProjectLevel": SearchIndex(
+        "level_fts", ("code", "name", "project_classification", "definition")
+    ),
+    "VolumeType": SearchIndex("volume_fts", ("code", "name", "description")),
+    "VolumeSubstance": SearchIndex(
+        "substance_fts", ("code", "name", "substance"), extra=("volume_category",)
+    ),
+    "KSMIFrameworkNode": SearchIndex(
+        "framework_fts", ("code", "name", "aliases", "definition")
+    ),
+}
 
 
 class KSMIGraphBuilder:
@@ -28,6 +45,7 @@ class KSMIGraphBuilder:
     def __init__(self) -> None:
         self._db: lb.Database | None = None
         self._conn: lb.Connection | None = None
+        self._search: GraphSearch | None = None
         self._node_counts: dict[str, int] = {}
         self._edge_counts: dict[str, int] = {}
         self._class_map: dict[str, str] = {}
@@ -43,6 +61,12 @@ class KSMIGraphBuilder:
     @property
     def is_built(self) -> bool:
         return self._built
+
+    @property
+    def search(self) -> GraphSearch:
+        if not self._built or self._search is None:
+            raise RuntimeError("Graph not built. Call build_from_yaml() first.")
+        return self._search
 
     def node_count(self, label: str) -> int:
         return self._node_counts.get(label, 0)
@@ -78,12 +102,15 @@ class KSMIGraphBuilder:
         self._db = lb.Database(":memory:")
         self._conn = lb.Connection(self._db)
 
-        self._load_extensions()
-        self._create_schema()
-        self._build_classification_map(schema)
-        self._create_nodes(schema)
-        self._create_relationships(schema)
-        self._create_fts_indexes()
+        try:
+            self._create_schema()
+            self._build_classification_map(schema)
+            self._create_nodes(schema)
+            self._create_relationships(schema)
+            self._search = GraphSearch(self._conn, KSMI_INDEXES)
+        except Exception:
+            self.close()
+            raise
 
         self._built = True
         logger.info(
@@ -91,11 +118,6 @@ class KSMIGraphBuilder:
             self._node_counts,
             self._edge_counts,
         )
-
-    def _load_extensions(self) -> None:
-        assert self._conn is not None
-        self._conn.execute("INSTALL FTS")
-        self._conn.execute("LOAD EXTENSION FTS")
 
     def _create_schema(self) -> None:
         assert self._conn is not None
@@ -536,48 +558,11 @@ class KSMIGraphBuilder:
             self._edge_counts.get("BELONGS_TO_FRAMEWORK", 0) + count
         )
 
-    def _create_fts_indexes(self) -> None:
-        assert self._conn is not None
-        indexes = [
-            (
-                "KSMIEntity",
-                "entity_fts",
-                ["code", "name", "aliases", "definition", "entity_type"],
-            ),
-            (
-                "ProjectLevel",
-                "level_fts",
-                ["code", "name", "project_classification", "definition"],
-            ),
-            ("VolumeType", "volume_fts", ["code", "name", "description"]),
-            (
-                "VolumeSubstance",
-                "substance_fts",
-                ["code", "name", "substance"],
-            ),
-            (
-                "KSMIFrameworkNode",
-                "framework_fts",
-                ["code", "name", "aliases", "definition"],
-            ),
-        ]
-        for table, idx_name, props in indexes:
-            try:
-                props_literal = "[" + ", ".join(f"'{p}'" for p in props) + "]"
-                self._conn.execute(
-                    f"CALL CREATE_FTS_INDEX('{table}', '{idx_name}', "
-                    f"{props_literal}, stemmer := 'indonesian')"
-                )
-                logger.debug("[KSMI-KG] fts_created | %s.%s", table, idx_name)
-            except Exception as e:
-                logger.warning(
-                    "[KSMI-KG] fts_error | table=%s idx=%s err=%s",
-                    table,
-                    idx_name,
-                    e,
-                )
-
     def close(self) -> None:
+        self._search = None
+        self._node_counts.clear()
+        self._edge_counts.clear()
+        self._class_map.clear()
         if self._conn is not None:
             with contextlib.suppress(Exception):
                 self._conn.close()

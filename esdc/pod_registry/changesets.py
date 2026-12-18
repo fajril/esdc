@@ -7,8 +7,10 @@ from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 
+from esdc.data_cache import bump_data_revision
 from esdc.pod_registry.store import (
     allocate_pod_id,
+    get_esdc_sqlite_path,
     get_sqlite_connection,
     validate_revision_effect,
 )
@@ -82,6 +84,8 @@ def apply_changeset(
                 ok=False,
                 errors=[RowError("apply", -1, f"constraint violation: {exc}")],
             )
+        if inserts or updates or deletes:
+            bump_data_revision(sqlite_path or get_esdc_sqlite_path())
         return ChangesetResult(
             ok=True,
             applied={

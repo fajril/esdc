@@ -1,15 +1,12 @@
-"""LangGraph chat agent: graph state, workflow, and tool dispatch."""
+"""LangGraph chat agent: graph state, model requests and tool dispatch."""
 
-# Standard library
 import asyncio
-import contextlib
 import json
 import logging
 import time
 from datetime import datetime, timedelta, timezone
-from typing import Any, cast
+from typing import Any
 
-# Third-party
 from langchain_core.language_models import BaseChatModel
 from langchain_core.messages import (
     AIMessage,
@@ -22,17 +19,33 @@ from langchain_core.runnables import Runnable
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 
-# Local
-from esdc.chat.context_manager import AgentState, manage_context_node
+from esdc.chat.context_manager import (
+    AgentState,
+    ContextBudgetError,
+    fit_model_context,
+    manage_context_node,
+)
 from esdc.chat.openterminal import get_openterminal_tools
-from esdc.chat.prompts import get_system_prompt
+from esdc.chat.prompts import DOMAIN_DEFINITIONS, get_system_prompt
 from esdc.chat.query_classifier import (
     QueryClassifier,
+    QueryType,
     format_classification_for_prompt,
     get_tools_for_classification,
 )
 from esdc.chat.skills import discover_skills, inject_skills_into_prompt, select_skills
 from esdc.chat.smart_query import simple_data_query
+from esdc.chat.tool_binding import ToolBindings, model_options, output_reserve
+from esdc.chat.tool_dispatch import (
+    LIMIT_MESSAGE,
+    MAX_TOOL_CALLS,
+    _count_executed_tool_signatures,
+    dispatch,
+    normalize_calls,
+)
+from esdc.chat.tool_dispatch import _tool_call_signature as _tool_call_signature
+from esdc.chat.tool_output import MAX_TOOL_RESULT_CHARS as MAX_TOOL_RESULT_CHARS
+from esdc.chat.tool_registry import INTERNAL_TOOL_NAMES, provider_tool_name
 from esdc.chat.tools import (
     aggregate_documents,
     entity_resolver,
@@ -52,423 +65,261 @@ from esdc.chat.tools import (
     semantic_search,
 )
 from esdc.llm_text import strip_thinking_tags
+from esdc.metrics import current_request, observe, resource_slot
 
-# Logger is configured by app.py (runs first)
-logger = logging.getLogger("esdc.chat.agent")
+logger = logging.getLogger(__name__)
 
-MAX_TOOL_CALLS = 50
 
-_context_length_cache: dict[str, int] = {}
+class _GraphState(AgentState, total=False):
+    """Additional per-run data; all fields are reset on a new invocation."""
+
+    strategy: str
+    query_type: str
+    initial_tools: list[str]
+    compact_prompt: str
+    synthesizing: bool
+    tool_rounds: int
+    token_cache: dict[str, int]
 
 
 def _detect_context_length(llm: BaseChatModel) -> int:
-    """Auto-detect model context length from LLM instance.
+    """Use provider metadata or local defaults; never repeat provider discovery."""
+    models = model_options(llm)
+    if models[0] is not llm:
+        return min(_detect_context_length(model) for model in models)
+    length = getattr(llm, "_esdc_context_length", None)
+    if isinstance(length, int) and length > 0:
+        return length
 
-    Priority:
-    1. Check ``_esdc_context_length`` metadata set by the provider's
-       ``create_llm()``. This is dynamically fetched from provider APIs
-       (Ollama API, Anthropic API, etc.) and is the source of truth.
-    2. Fallback to ``isinstance()`` detection + static dicts (legacy).
-    3. Fallback to ``DEFAULT_CONTEXT_LENGTH``.
-
-    Results are cached by a deterministic model key.
-    """
-    # ── Priority 1: provider metadata ──────────────────────────
-    val: int = 0
-    try:
-        raw = getattr(llm, "_esdc_context_length", 0)
-        if isinstance(raw, int) and raw > 0:
-            val = raw
-    except AttributeError:
-        pass
-
-    if val > 0:
-        logger.info(
-            "[CONTEXT_LENGTH] from_provider_metadata | context_length=%d",
-            val,
-        )
-        return val
-
-    # Build a cache key from the LLM instance's identity.
-    model_key = ""
-    try:
-        from langchain_ollama import ChatOllama
-
-        if isinstance(llm, ChatOllama):
-            model = getattr(llm, "model", "")
-            model_key = f"ollama:{model}"
-    except ImportError:
-        pass
-
-    if not model_key:
-        try:
-            from langchain_openai import ChatOpenAI
-
-            if isinstance(llm, ChatOpenAI):
-                model_key = f"openai:{llm.model_name}"
-        except ImportError:
-            pass
-
-    if not model_key:
-        try:
-            from langchain_anthropic import ChatAnthropic
-
-            if isinstance(llm, ChatAnthropic):
-                model_key = f"anthropic:{llm.model}"
-        except ImportError:
-            pass
-
-    if not model_key:
-        try:
-            from langchain_google_genai import ChatGoogleGenerativeAI
-
-            if isinstance(llm, ChatGoogleGenerativeAI):
-                model_key = f"google:{llm.model}"
-        except ImportError:
-            pass
-
-    if not model_key:
-        try:
-            from langchain_openai import AzureChatOpenAI
-
-            if isinstance(llm, AzureChatOpenAI):
-                model_key = f"azure_openai:{llm.azure_deployment}"  # type: ignore[attr-defined]
-        except ImportError:
-            pass
-
-    if not model_key:
-        try:
-            from langchain_groq import ChatGroq
-
-            if isinstance(llm, ChatGroq):
-                model_key = f"groq:{llm.model}"  # type: ignore[attr-defined]
-        except ImportError:
-            pass
-
-    if model_key:
-        if model_key in _context_length_cache:
-            return _context_length_cache[model_key]
-
-        # ── Priority 2: static provider dicts ────────────────────
-        from esdc.providers import get_provider
-
-        provider_type = model_key.split(":")[0]
-        provider_cls = get_provider(provider_type)
-        if provider_cls is not None:
-            model_name = model_key.split(":", 1)[1]
-            model_context_length = provider_cls.get_actual_context_length(model_name)
-            if model_context_length > 0:
-                _context_length_cache[model_key] = model_context_length
-                logger.info(
-                    "[CONTEXT_LENGTH] from_provider_static | "
-                    "model_key=%s | context_length=%d",
-                    model_key,
-                    model_context_length,
-                )
-                return model_context_length
-
-    # ── Priority 3: default fallback ─────────────────────────
+    from esdc.providers import get_provider
     from esdc.providers.base import DEFAULT_CONTEXT_LENGTH
 
-    model_context_length = DEFAULT_CONTEXT_LENGTH
-    logger.debug(
-        "[CONTEXT_LENGTH] using_default | context_length=%d",
-        model_context_length,
-    )
-    return model_context_length
+    provider_name = getattr(llm, "_esdc_provider_type", None)
+    if not provider_name:
+        # Legacy callers can pass an SDK model directly.
+        provider_name = {
+            "ChatOllama": "ollama",
+            "ChatOpenAI": "openai",
+            "AzureChatOpenAI": "azure_openai",
+            "ChatAnthropic": "anthropic",
+            "ChatGoogleGenerativeAI": "google",
+            "ChatGroq": "groq",
+        }.get(type(llm).__name__)
+    provider = get_provider(provider_name) if provider_name else None
+    if provider:
+        model = (
+            getattr(llm, "_esdc_model_name", None)
+            or getattr(llm, "model_name", None)
+            or getattr(llm, "model", None)
+            or getattr(llm, "azure_deployment", "")
+        )
+        return provider.get_context_length(model) or DEFAULT_CONTEXT_LENGTH
+    return DEFAULT_CONTEXT_LENGTH
 
 
 def _merge_allowed_tools(
-    classifier_tools: list[str],
-    conditional_tool_names: set[str],
+    classifier_tools: list[str], conditional_tool_names: set[str]
 ) -> list[str]:
-    """Classifier-selected tools plus conditionally-registered ones.
-
-    Conditionally-registered tools (OpenTerminal sandbox tools, external
-    passthrough tools) are not known to the classifier, so they must always
-    stay allowed. Everything else follows the classifier's restriction.
-    """
+    """Keep graph-specific tools that the classifier cannot know about."""
     return sorted(set(classifier_tools) | conditional_tool_names)
 
 
-MAX_TOOL_RESULT_CHARS = 10000
-
-# A signature is blocked once it would be the 3rd+ execution of an
-# identical tool+args call (i.e. 2 prior executions already happened):
-# repeating past this point cannot change the output and only burns the
-# MAX_TOOL_CALLS budget (see the Entity Resolver death-spiral in
-# docs/plans/2026-07-13-improve-document-search-usage.md).
-_LOOP_DETECTION_MAX_PRIOR_EXECUTIONS = 2
-
-_REPEATED_CALL_BLOCKED_PREFIX = "REPEATED CALL BLOCKED"
+async def _invoke(model: Runnable, messages: list[AnyMessage]) -> AIMessage:
+    async with resource_slot("llm"):
+        observe("model_invocation_count")
+        start = time.perf_counter()
+        try:
+            return await asyncio.wait_for(model.ainvoke(messages), timeout=120)
+        finally:
+            observe("model_invocation_ms", (time.perf_counter() - start) * 1000)
 
 
-def _tool_call_signature(tool_name: str, tool_args: Any) -> str:
-    """Build a stable signature identifying a tool call by name + args.
-
-    Used by the tool_node loop guard to recognize when the LLM repeats an
-    identical call instead of trying something different.
-    """
-    if isinstance(tool_args, str):
-        with contextlib.suppress(json.JSONDecodeError, TypeError):
-            tool_args = json.loads(tool_args)
-    return f"{tool_name}:{json.dumps(tool_args, sort_keys=True, default=str)}"
-
-
-def _count_executed_tool_signatures(messages: list[AnyMessage]) -> dict[str, int]:
-    """Count prior tool executions per call signature in the current turn.
-
-    Only messages after the last HumanMessage are counted: a user asking
-    the same question in a later turn legitimately re-runs the same tool
-    calls and must not inherit counts from earlier turns.
-
-    Pairs each ToolMessage with the tool_call it answers (matched by
-    tool_call_id against preceding AIMessage.tool_calls) to recover the
-    tool+args combination it represents. Calls the loop guard itself
-    already blocked (content prefixed with "REPEATED CALL BLOCKED") never
-    actually executed, so they are not counted.
-    """
-    turn_start = 0
-    for i in range(len(messages) - 1, -1, -1):
-        if isinstance(messages[i], HumanMessage):
-            turn_start = i + 1
-            break
-    turn_messages = messages[turn_start:]
-
-    call_index: dict[str, tuple[str, Any]] = {}
-    for msg in turn_messages:
-        if isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
-            for tc in msg.tool_calls:
-                tc_id = tc.get("id")
-                if tc_id:
-                    call_index[tc_id] = (tc.get("name", "unknown"), tc.get("args", {}))
-
-    counts: dict[str, int] = {}
-    for msg in turn_messages:
-        if isinstance(msg, ToolMessage) and not str(msg.content).startswith(
-            _REPEATED_CALL_BLOCKED_PREFIX
-        ):
-            entry = call_index.get(msg.tool_call_id)
-            if entry is None:
-                continue
-            signature = _tool_call_signature(*entry)
-            counts[signature] = counts.get(signature, 0) + 1
-    return counts
-
-
-async def generate_conversation_title(
-    llm: BaseChatModel,
-    user_query: str,
+async def _generate_label(
+    llm: BaseChatModel, user_query: str, field: str, instruction: str, limit: int
 ) -> str:
-    """Generate a short title/summary for the conversation based on first query.
+    try:
+        response = await _invoke(
+            llm,
+            [
+                SystemMessage(
+                    content=(
+                        f"{instruction} Respond in the same language as the query. "
+                        f'Only JSON, no Markdown: {{"{field}": "..."}}.'
+                    )
+                ),
+                HumanMessage(content=user_query[:4096]),
+            ],
+        )
+        raw = getattr(response, "text", response.content)
+        text = strip_thinking_tags(str(raw).strip())
+        value = text.strip().strip("\"'")
+        start, end = text.find("{"), text.rfind("}")
+        if 0 <= start < end:
+            try:
+                parsed = json.loads(text[start : end + 1])
+                label = parsed.get(field)
+                if isinstance(label, list) and field == "tags":
+                    label = ", ".join(str(item) for item in label[:3])
+                if isinstance(label, str):
+                    value = label
+            except ValueError:
+                pass
+    except Exception as exc:
+        logger.warning(
+            "Conversation %s generation failed: %s", field, type(exc).__name__
+        )
+        if isinstance(exc, asyncio.TimeoutError) and current_request.get() is not None:
+            raise
+        value = user_query.strip()
+    return value if len(value) <= limit else value[: limit - 3] + "..."
 
-    Args:
-        llm: Language model to use for generation
-        user_query: First user query
 
-    Returns:
-        Short title (max 50 chars) summarizing the conversation
-    """
-    prompt = (
-        "Buatkan judul singkat (maks. 50 karakter) yang merangkum "
-        "pertanyaan user berikut dalam BAHASA yang SAMA dengan "
-        "pertanyaan user.\n"
-        "Judul harus ringkas dan padat.\n\n"
-        "INSTRUCTION: Selalu respons dalam format JSON berikut (tanpa markdown):\n"
-        '{{"title": "judul ringkas di sini"}}\n\n'
-        "Contoh:\n"
-        '- "berapa cadangan nasional" -> '
-        '{{"title": "Cadangan nasional"}}\n'
-        '- "buatkan profil produksi EOR" -> '
-        '{{"title": "Profil produksi EOR"}}\n'
-        '- "berapa cadangan lapangan Duri" -> '
-        '{{"title": "Cadangan lapangan Duri"}}\n'
-        '- "how much oil reserves in Rokan field" -> '
-        '{{"title": "Oil Reserves Rokan Field"}}\n'
-        '- "list all working areas with gas production" -> '
-        '{{"title": "Working Areas Gas Production"}}\n'
-        '- "compare reserves between 2020 and 2023" -> '
-        '{{"title": "Reserve Comparison 2020-2023"}}\n\n'
-        "Pertanyaan user: {query}\n\n"
-        "Judul:"
+async def generate_conversation_title(llm: BaseChatModel, user_query: str) -> str:
+    """Generate a title in the query's language, bounded to 50 characters."""
+    return await _generate_label(
+        llm, user_query, "title", "Write a short conversation title (max 50 chars).", 50
     )
 
-    try:
-        messages = [
-            SystemMessage(
-                content=(
-                    "Kamu adalah asisten yang membuat judul percakapan "
-                    "singkat dan ringkas. Gunakan bahasa yang sama dengan "
-                    "pertanyaan user. Hanya respons dalam format JSON "
-                    'tanpa markdown: {{"title": "..."}}.'
-                )
-            ),
-            HumanMessage(content=prompt.format(query=user_query)),
-        ]
 
-        # Log inference start with prompt details
-        total_chars = sum(len(str(m.content)) for m in messages)
-        logger.debug(
-            "[INFERENCE] title_generation_start | messages=%d | total_chars=%d",
-            len(messages),
-            total_chars,
-        )
-        inference_start = time.perf_counter()
-
-        response = await llm.ainvoke(messages)
-
-        # Log inference completion
-        inference_elapsed_ms = (time.perf_counter() - inference_start) * 1000
-        response_content = (
-            response.content if hasattr(response, "content") else str(response)
-        )
-        content_len = len(response_content) if response_content else 0
-        logger.debug(
-            "[INFERENCE] title_generation_complete | elapsed=%.2fms | response_len=%d",
-            inference_elapsed_ms,
-            content_len,
-        )
-
-        raw_text = str(response.content).strip() if response.content else ""
-        raw_text = strip_thinking_tags(raw_text)
-
-        # Parse JSON title
-        title = ""
-        if raw_text:
-            try:
-                json_start = raw_text.find("{")
-                json_end = raw_text.rfind("}") + 1
-                if json_start >= 0 and json_end > json_start:
-                    parsed = json.loads(raw_text[json_start:json_end])
-                    title = parsed.get("title", "")
-            except (json.JSONDecodeError, ValueError):
-                pass
-
-        # Fallback: plain text extraction if JSON parsing fails
-        if not title:
-            title = raw_text.strip().strip("\"'")
-
-        if len(title) > 50:
-            title = title[:47] + "..."
-
-        return title
-    except Exception:
-        logger.exception(
-            "[INFERENCE] title_generation_error | query=%r",
-            user_query[:80],
-        )
-        query_clean = user_query.strip()
-        if len(query_clean) > 50:
-            return query_clean[:47] + "..."
-        return query_clean
-
-
-async def generate_conversation_tags(
-    llm: BaseChatModel,
-    user_query: str,
-) -> str:
-    """Generate broad tags categorizing the conversation.
-
-    Args:
-        llm: Language model to use for generation
-        user_query: First user query
-
-    Returns:
-        Comma-separated tags (max 100 chars)
-    """
-    prompt = (
-        "Generate 1-3 broad tags categorizing this user query.\n"
-        "The tags should be general categories.\n\n"
-        "INSTRUCTION: Selalu respons dalam format JSON berikut (tanpa markdown):\n"
-        '{{"tags": "tag1, tag2, tag3"}}\n\n'
-        "Examples:\n"
-        '- "how much oil reserves in Rokan field" -> '
-        '{{"tags": "Reserves, Oil, Rokan"}}\n'
-        '- "list all working areas with gas production" -> '
-        '{{"tags": "Working Areas, Gas Production"}}\n'
-        '- "compare reserves between 2020 and 2023" -> '
-        '{{"tags": "Reserves, Comparison"}}\n\n'
-        "User query: {query}\n\n"
-        "Tags:"
+async def generate_conversation_tags(llm: BaseChatModel, user_query: str) -> str:
+    """Generate one to three comma-separated tags, bounded to 100 characters."""
+    return await _generate_label(
+        llm, user_query, "tags", "Give 1-3 broad comma-separated topic tags.", 100
     )
-
-    try:
-        messages = [
-            SystemMessage(
-                content=(
-                    "You are a helpful assistant that "
-                    "generates broad categorization tags. "
-                    "Respond ONLY in JSON format: "
-                    '{{"tags": "tag1, tag2, ..."}}. '
-                    "No markdown, no explanation."
-                )
-            ),
-            HumanMessage(content=prompt.format(query=user_query)),
-        ]
-
-        total_chars = sum(len(str(m.content)) for m in messages)
-        logger.debug(
-            "[INFERENCE] tag_generation_start | messages=%d | total_chars=%d",
-            len(messages),
-            total_chars,
-        )
-        inference_start = time.perf_counter()
-
-        response = await llm.ainvoke(messages)
-
-        inference_elapsed_ms = (time.perf_counter() - inference_start) * 1000
-        response_content = (
-            response.content if hasattr(response, "content") else str(response)
-        )
-        content_len = len(response_content) if response_content else 0
-        logger.debug(
-            "[INFERENCE] tag_generation_complete | elapsed=%.2fms | response_len=%d",
-            inference_elapsed_ms,
-            content_len,
-        )
-
-        raw_text = str(response.content).strip() if response.content else ""
-        raw_text = strip_thinking_tags(raw_text)
-
-        # Parse JSON tags
-        tags = ""
-        if raw_text:
-            try:
-                json_start = raw_text.find("{")
-                json_end = raw_text.rfind("}") + 1
-                if json_start >= 0 and json_end > json_start:
-                    parsed = json.loads(raw_text[json_start:json_end])
-                    tags = parsed.get("tags", "")
-            except (json.JSONDecodeError, ValueError):
-                pass
-
-        # Fallback: plain text extraction if JSON parsing fails
-        if not tags:
-            tags = raw_text.strip().strip("\"'")
-
-        if len(tags) > 100:
-            tags = tags[:97] + "..."
-
-        return tags
-    except Exception:
-        logger.exception(
-            "[INFERENCE] tag_generation_error | query=%r",
-            user_query[:80],
-        )
-        query_clean = user_query.strip()
-        if len(query_clean) > 100:
-            return query_clean[:97] + "..."
-        return query_clean
 
 
 def _latest_human_text(messages: list[AnyMessage]) -> str:
     for message in reversed(messages):
-        if not isinstance(message, HumanMessage):
-            continue
-        if isinstance(message.content, str) and message.content.strip():
-            return message.content
-        return ""
+        if isinstance(message, HumanMessage):
+            return str(message.text)
     return ""
+
+
+def _single_system(messages: list[AnyMessage]) -> list[AnyMessage]:
+    """Qwen templates require all text instructions in a single leading turn."""
+    instructions = []
+    others = []
+    for msg in messages:
+        if isinstance(msg, SystemMessage) and isinstance(msg.content, str):
+            if msg.content:
+                instructions.append(msg.content)
+        else:
+            others.append(msg)
+    return [SystemMessage(content="\n\n".join(instructions)), *others]
+
+
+def _model_messages(
+    state: _GraphState, prompt: str, single_system: bool
+) -> list[AnyMessage]:
+    now = datetime.now(timezone(timedelta(hours=7))).strftime("%Y-%m-%d %H:%M WIB")
+    messages: list[AnyMessage] = [
+        SystemMessage(content=f"{prompt}\n\nCurrent datetime: {now}")
+    ]
+    messages.extend(
+        msg
+        for msg in state["messages"]
+        if not (isinstance(msg, AIMessage) and not msg.content and not msg.tool_calls)
+    )
+    if strategy := state.get("strategy"):
+        messages.append(SystemMessage(content=strategy))
+    attempts = state.get("tool_call_count", 0)
+    if attempts >= MAX_TOOL_CALLS:
+        messages.append(SystemMessage(content=LIMIT_MESSAGE))
+    elif attempts >= 20:
+        hint = (
+            "Synthesize now unless another tool is essential."
+            if attempts >= 35
+            else "If there is enough evidence, give your answer now."
+        )
+        messages.append(
+            SystemMessage(content=f"Used {attempts}/{MAX_TOOL_CALLS} tools. {hint}")
+        )
+    return _single_system(messages) if single_system else messages
+
+
+def _default_tools() -> list[Any]:
+    return [
+        simple_data_query,
+        entity_resolver,
+        knowledge_traversal,
+        explore_entity,
+        resolve_spatial,
+        semantic_search,
+        search_documents,
+        read_document,
+        aggregate_documents,
+        execute_sql,
+        get_schema,
+        list_tables,
+        get_recommended_table,
+        resolve_uncertainty_level,
+        search_problem_cluster,
+        get_timeseries_columns,
+        get_resources_columns,
+    ]
+
+
+def _parallel_reads(tools: dict[str, Any]) -> set[str]:
+    # Each of these owns a separate DB connection or is a pure lookup.
+    # Shared knowledge graphs, embedders and sandbox commands stay serial.
+    names = {
+        tool.name
+        for tool in (
+            execute_sql,
+            simple_data_query,
+            entity_resolver,
+            get_schema,
+            list_tables,
+            get_recommended_table,
+            resolve_uncertainty_level,
+            get_timeseries_columns,
+            get_resources_columns,
+            search_problem_cluster,
+        )
+    }
+    return {
+        name
+        for name, tool in tools.items()
+        if (getattr(tool, "metadata", None) or {}).get("read_only", name in names)
+        is True
+    }
+
+
+def _essential_tools(query_type: str) -> set[str]:
+    """Last resort for a window too small to fit the normal schema set."""
+    if query_type == "DOCUMENT":
+        return {"Document Search", "Document Reader", "Document Aggregator"}
+    if query_type == "CONCEPTUAL":
+        return {"SQL Executor", "Semantic Search", "Problem Cluster Search"}
+    if query_type == "SPATIAL":
+        return {"SQL Executor", "Spatial Resolver"}
+    if query_type == "COMPLEX_FACTUAL":
+        return {"SQL Executor", "Knowledge Traversal", "Entity Knowledge Explorer"}
+    if query_type == "YEAR_TRANSITION":
+        return {"SQL Executor", "Schema Inspector", "Timeseries Column Guide"}
+    return {"SQL Executor", "Schema Inspector", "Entity Resolver", "Simple Data Query"}
+
+
+def _smaller_tool_set(
+    state: _GraphState, names: tuple[str, ...], conditional: set[str]
+) -> tuple[str, ...]:
+    """Keep a route to alternative evidence when a full retry exceeds the window."""
+    kind = state.get("query_type", "")
+    initial = set(state.get("initial_tools", names))
+    verification = (
+        {"Document Search", "Document Aggregator"}
+        if kind == "DOCUMENT"
+        else {"Entity Resolver", "Entity Knowledge Explorer", "Table Selector"}
+    )
+    for subset in (
+        initial | verification,
+        initial,
+        _essential_tools(kind) | conditional,
+    ):
+        smaller = tuple(name for name in names if name in subset)
+        if smaller and smaller != names:
+            return smaller
+    return ()
 
 
 def create_agent(
@@ -479,631 +330,263 @@ def create_agent(
     external_tool_names: set[str] | None = None,
     external_tools: list | None = None,
 ) -> Runnable:
-    """Create a LangGraph agent with tools.
+    """Compile an agent with graph-local bindings and invocation-local counters.
 
-    Args:
-        llm: A LangChain chat model
-        tools: Optional list of tools. Defaults to all registered tools
-        checkpointer: Optional checkpointer for memory persistence
-        context_length: Maximum context length in tokens for messages.
-            If None, auto-detected from the LLM model's context window.
-            Explicit values (e.g. from TUI) take precedence.
-        external_tool_names: Set of tool names that are external (e.g. OpenTerminal).
-            External tool calls are not executed server-side; instead, a marker
-            is returned for the Responses API to pass through to the client.
-        external_tools: Optional list of LangChain tool objects for external tools.
-            These are bound to the LLM so it can call them, but their execution
-            is intercepted by tool_node and returned as markers.
-
-    Returns:
-        A compiled StateGraph agent
+    External calls are returned to the client. The graph completes the internal
+    portion of that batch and stops until client results arrive on a new run.
     """
-    if context_length is None:
-        context_length = _detect_context_length(llm)
-    provider_type = getattr(llm, "_esdc_provider_type", None)
-    model_name = getattr(llm, "_esdc_model_name", None)
-    base_url = getattr(llm, "_esdc_base_url", None)
-    if tools is None:
-        tools = [
-            simple_data_query,
-            entity_resolver,
-            knowledge_traversal,
-            explore_entity,
-            resolve_spatial,
-            semantic_search,
-            search_documents,
-            read_document,
-            aggregate_documents,
-            execute_sql,
-            get_schema,
-            list_tables,
-            get_recommended_table,
-            resolve_uncertainty_level,
-            search_problem_cluster,
-            get_timeseries_columns,
-            get_resources_columns,
-        ]
-
-    # Conditionally add OpenTerminal tools when configured
-    openterminal_tools = get_openterminal_tools()
-    if openterminal_tools:
-        tools = tools + openterminal_tools
-
-    if external_tools:
-        tools = tools + external_tools
-
-    _external_tool_names = external_tool_names or set()
-
-    conditional_tool_names: set[str] = set(_external_tool_names)
-    if openterminal_tools:
-        conditional_tool_names |= {t.name for t in openterminal_tools}
-
-    all_tools: dict[str, Any] = {tool.name: tool for tool in tools}
-
-    # Discover skills and inject their instructions into the system prompt
-    skills = discover_skills()
-
-    tools_by_name = dict(all_tools)
-
-    def init_node(state: AgentState) -> dict[str, Any]:
-        """Initialize system prompt and defaults in state (runs once)."""
-        system_prompt = get_system_prompt()
-        selected_skills = select_skills(_latest_human_text(state["messages"]), skills)
-        if selected_skills:
-            system_prompt = inject_skills_into_prompt(system_prompt, selected_skills)
-        logger.debug(
-            "[INIT] system_prompt_set | len=%d | selected_skills=%s",
-            len(system_prompt),
-            [skill.name for skill in selected_skills],
-        )
-        return {
-            "system_prompt": system_prompt,
-            "allowed_tools": list(all_tools.keys()),
-            "tool_call_count": 0,
-        }
-
-    _max_tool_calls_reached_msg = (
-        "Tool call limit reached ({limit}). "
-        "You must now provide your final answer using the data you already have. "
-        "Do NOT make any more tool calls."
+    window = (
+        context_length if context_length is not None else _detect_context_length(llm)
+    )
+    reserve = output_reserve(llm, window)
+    models = model_options(llm)
+    primary = models[0]
+    provider_type = getattr(primary, "_esdc_provider_type", None)
+    model_name = getattr(primary, "_esdc_model_name", None)
+    base_url = getattr(primary, "_esdc_base_url", None)
+    single_system = any(
+        not (name := getattr(model, "_esdc_model_name", None))
+        or "qwen" in str(name).lower()
+        for model in models
     )
 
-    async def agent_node(state: AgentState) -> dict[str, list[AnyMessage]]:
-        """Agent node that calls the LLM with tools."""
-        system_prompt = state.get("system_prompt", "")
-        if not system_prompt:
-            system_prompt = get_system_prompt()
-            logger.warning(
-                "[AGENT] system_prompt missing from state, regenerating | len=%d",
-                len(system_prompt),
+    builtins = _default_tools()
+    selected = builtins if tools is None else tools
+    terminal = get_openterminal_tools() or []
+    # Direct library callers may not have gone through categorize_tools.
+    # Reserve both Python and display names for the server's implementations.
+    client_tools = [
+        tool for tool in external_tools or () if tool.name not in INTERNAL_TOOL_NAMES
+    ]
+    external = set(external_tool_names or ()) - INTERNAL_TOOL_NAMES
+    external.update(tool.name for tool in client_tools)
+    conditional = {tool.name for tool in terminal} | external
+    # Custom tools supplied explicitly by library callers have no classifier rule.
+    conditional.update({tool.name for tool in selected} - {t.name for t in builtins})
+    all_tools = {tool.name: tool for tool in [*selected, *terminal, *client_tools]}
+    parallel_reads = _parallel_reads(all_tools)
+    # Providers such as OpenAI reject spaces in function names. Keep the
+    # original objects for dispatch, classification and custom library agents.
+    schemas = all_tools.copy()
+    if provider_type and tools is None:
+        for tool in [*builtins, *terminal]:
+            schemas[tool.name] = tool.model_copy(
+                update={"name": provider_tool_name(tool.name)}
             )
+    bindings = ToolBindings(llm, schemas)
+    skills = discover_skills()
+    classifier = QueryClassifier()
+    full_prompt = get_system_prompt()
+    short_prompt = get_system_prompt(simple=True)
+    domain_prompt = f"{short_prompt}\n\n{DOMAIN_DEFINITIONS}"
+    all_names = sorted(all_tools)
 
-        big_sys_in_msgs = [
-            m
-            for m in state["messages"]
-            if isinstance(m, SystemMessage) and len(str(m.content)) > 10000
-        ]
-        if big_sys_in_msgs:
-            logger.warning(
-                "[AGENT] DUPLICATE_SYSTEM_PROMPT_DETECTED | big_sys_count=%d | "
-                "total_msgs=%d | prompt_len=%d",
-                len(big_sys_in_msgs),
-                len(state["messages"]),
-                len(system_prompt),
-            )
-
-        # Filter out empty assistant messages that can cause death spiral
-        # when accumulated in conversation history
-        filtered_messages = []
-        empty_count = 0
-        for m in state["messages"]:
-            if isinstance(m, AIMessage) and not m.content and not m.tool_calls:
-                empty_count += 1
-                continue
-            filtered_messages.append(m)
-        if empty_count:
-            logger.warning(
-                "[AGENT] Filtered %d empty AIMessage from history",
-                empty_count,
-            )
-
-        # Inject current datetime so model knows "latest" context
-        wib = timezone(timedelta(hours=7))
-        now = datetime.now(wib).strftime("%Y-%m-%d %H:%M WIB")
-        messages_with_system = [
-            SystemMessage(content=f"{system_prompt}\n\nCurrent datetime: {now}")
-        ] + filtered_messages
-
-        tool_call_count = state.get("tool_call_count", 0)
-        if tool_call_count >= 35:
-            nudge = (
-                f"CRITICAL: You have already made {tool_call_count} tool calls. "
-                "You are approaching the limit of 50. "
-                "You MUST synthesize the data you already have and respond directly. "
-                "Do NOT make more tool calls unless absolutely essential."
-            )
-            messages_with_system.append(SystemMessage(content=nudge))
-            logger.info(
-                "[AGENT] strong_nudge_injected | tool_call_count=%d",
-                tool_call_count,
-            )
-        elif tool_call_count >= 20:
-            nudge = (
-                f"NOTE: You have made {tool_call_count} tool calls. "
-                "If you have enough data to answer the user's question, "
-                "consider synthesizing your findings rather than making more calls."
-            )
-            messages_with_system.append(SystemMessage(content=nudge))
-            logger.info(
-                "[AGENT] gentle_nudge_injected | tool_call_count=%d",
-                tool_call_count,
-            )
-
-        # Qwen-family chat templates (Qwen3.x, e.g. Qwen3.6-27B) reject ANY
-        # system message that is not the very first message: the template
-        # raises a Jinja exception ("System message must be at the
-        # beginning") which llama.cpp surfaces as HTTP 400 "Unable to
-        # generate parser for this template. Automatic parser generation
-        # failed". Trailing system messages here are the classifier
-        # strategy, tool-limit nudges, and compaction summaries, so merge
-        # all of their content into the leading system prompt. Providers
-        # that support mid-conversation system messages keep their current
-        # placement; an unknown model is treated as strict (a single
-        # leading system message works on every template).
-        if model_name is None or "qwen" in str(model_name).lower():
-            leading_system = messages_with_system[0]
-            trailing_system_text: list[str] = []
-            merged_messages = [leading_system]
-            for msg in messages_with_system[1:]:
-                if isinstance(msg, SystemMessage):
-                    if isinstance(msg.content, str):
-                        if msg.content:
-                            trailing_system_text.append(msg.content)
-                        # Empty system messages are noise; dropped.
-                    else:
-                        # Non-text content can't merge into the prompt
-                        # text; keep it in place so no content vanishes,
-                        # though a strict Qwen template may reject it.
-                        merged_messages.append(msg)
-                        logger.warning(
-                            "[AGENT] kept trailing SystemMessage with non-text "
-                            "content in place (Qwen template may reject it)"
-                        )
-                else:
-                    merged_messages.append(msg)
-            if trailing_system_text:
-                merged_system_content = "\n\n".join(
-                    [str(leading_system.content), *trailing_system_text]
-                )
-                merged_messages[0] = SystemMessage(content=merged_system_content)
-                messages_with_system = merged_messages
-                logger.info(
-                    "[AGENT] merged %d trailing SystemMessage(s) into leading "
-                    "system prompt",
-                    len(trailing_system_text),
-                )
-
-        allowed_tools = state.get("allowed_tools", list(all_tools.keys()))
-        selected_tools = [
-            all_tools[name] for name in allowed_tools if name in all_tools
-        ]
-        if not selected_tools:
-            selected_tools = list(all_tools.values())
-
-        llm_with_selected_tools = llm.bind_tools(selected_tools)
-
-        total_chars = sum(len(str(m.content)) for m in messages_with_system)
-        system_prompt_len = len(system_prompt)
-        user_messages = len(
-            [m for m in messages_with_system if isinstance(m, HumanMessage)]
-        )
-        logger.debug(
-            "[INFERENCE] llm_invoke_start | messages=%d | user_messages=%d | "
-            "system_prompt_len=%d | total_chars=%d | allowed_tools=%s",
-            len(messages_with_system),
-            user_messages,
-            system_prompt_len,
-            total_chars,
-            allowed_tools,
-        )
-        inference_start = time.perf_counter()
-
-        try:
-            response = await asyncio.wait_for(
-                llm_with_selected_tools.ainvoke(messages_with_system),
-                timeout=120,
-            )
-        except asyncio.TimeoutError:
-            inference_elapsed_ms = (time.perf_counter() - inference_start) * 1000
-            logger.error(
-                "[INFERENCE] llm_invoke_timeout | elapsed=%.2fms | timeout=120s",
-                inference_elapsed_ms,
-            )
-            return {
-                "messages": [
-                    cast(
-                        AnyMessage,
-                        AIMessage(
-                            content="Maaf, permintaan Anda memakan waktu terlalu lama untuk diproses. Silakan coba lagi atau sederhanakan pertanyaan Anda."  # noqa: E501
-                        ),
-                    )
-                ]
-            }
-
-        inference_elapsed_ms = (time.perf_counter() - inference_start) * 1000
-        response_len = len(str(response.content)) if hasattr(response, "content") else 0
-        ai_response = cast(AIMessage, response)
-        has_tool_calls = bool(ai_response.tool_calls)
-        tool_call_count = len(ai_response.tool_calls) if has_tool_calls else 0
-        logger.debug(
-            "[INFERENCE] llm_invoke_complete | elapsed=%.2fms | response_len=%d | "
-            "has_tool_calls=%s | tool_calls=%d",
-            inference_elapsed_ms,
-            response_len,
-            has_tool_calls,
-            tool_call_count,
-        )
-
-        if not response.content and not has_tool_calls:
-            logger.warning("[AGENT] Empty LLM response, injecting fallback")
-            return {
-                "messages": [
-                    cast(
-                        AnyMessage,
-                        AIMessage(
-                            content="Maaf, saya tidak dapat memproses permintaan Anda. Silakan coba lagi."  # noqa: E501
-                        ),
-                    )
-                ]
-            }
-
-        return {"messages": [cast(AnyMessage, response)]}
-
-    def should_continue(state: AgentState) -> str:
-        """Determine if we should continue to tools or end."""
-        tool_call_count = state.get("tool_call_count", 0)
-        if tool_call_count >= MAX_TOOL_CALLS:
-            logger.warning(
-                "[TOOL] TOOL_LIMIT: Reached %d tool calls, forcing end",
-                tool_call_count,
-            )
-            return END
+    def init_node(state: _GraphState) -> dict[str, Any]:
         messages = state["messages"]
-        if not messages:
-            logger.warning("[AGENT] should_continue: empty messages, ending")
-            return END
-
-        last_message = messages[-1]
-
-        ai_message = cast(AIMessage, last_message)
-        if hasattr(ai_message, "tool_calls") and ai_message.tool_calls:
-            tool_call_count = state.get("tool_call_count", 0)
-            if tool_call_count >= MAX_TOOL_CALLS:
-                # Check if we already sent a "limit reached" response
-                # (ToolMessage with the limit-reached message). If so, the
-                # LLM ignored it and tried to call tools again — force END.
-                for msg in reversed(messages):
-                    if isinstance(
-                        msg, ToolMessage
-                    ) and _max_tool_calls_reached_msg.format(
-                        limit=MAX_TOOL_CALLS
-                    ) in str(msg.content):
-                        logger.warning(
-                            "🔧 TOOL_LIMIT: LLM still calling tools after "
-                            "limit-reached message, forcing END"
-                        )
-                        return END
-
-                logger.warning(
-                    "🔧 TOOL_LIMIT: Reached %d tool calls, routing to tool_node "
-                    "for limit-reached response before final synthesis",
-                    tool_call_count,
+        query = _latest_human_text(messages)
+        selected_skills = select_skills(query, skills)
+        compact = inject_skills_into_prompt(short_prompt, selected_skills)
+        prompt = inject_skills_into_prompt(full_prompt, selected_skills)
+        focused = False
+        allowed = all_names
+        query_type = ""
+        strategy = ""
+        if query:
+            try:
+                classification = classifier.classify(query)
+                query_type = classification.query_type.name
+                strategy = format_classification_for_prompt(classification)
+                # Skills may span several categories. Keep their instructions
+                # and the full tool set together throughout the invocation.
+                names = (
+                    get_tools_for_classification(classification, simple=True)
+                    if classification.can_narrow and not selected_skills
+                    else []
                 )
-            return "tools"
+                if any(name in all_tools for name in names):
+                    allowed = [
+                        name
+                        for name in _merge_allowed_tools(names, conditional)
+                        if name in all_tools
+                    ]
+                    focused = True
+                    prompt = (
+                        domain_prompt
+                        if classification.needs_knowledge
+                        or classification.query_type == QueryType.YEAR_TRANSITION
+                        else compact
+                    )
+            except Exception:
+                logger.warning("Query classification failed", exc_info=True)
 
-        return END
-
-    async def tool_node(state: AgentState) -> dict[str, Any]:
-        """Tool execution node."""
-        result = []
-        last_message = state["messages"][-1]
-        allowed_tools = set(state.get("allowed_tools", list(all_tools.keys())))
-        current_tool_count = state.get("tool_call_count", 0)
-
-        ai_message = cast(AIMessage, last_message)
-        if not hasattr(ai_message, "tool_calls") or not ai_message.tool_calls:
-            return {"messages": [], "tool_call_count": current_tool_count}
-
-        if current_tool_count >= MAX_TOOL_CALLS:
-            logger.warning(
-                "[TOOL_NODE] Forced stop: tool_call_count=%d >= MAX_TOOL_CALLS=%d | "
-                "returning limit-reached messages for %d pending calls",
-                current_tool_count,
-                MAX_TOOL_CALLS,
-                len(ai_message.tool_calls),
+        updates: dict[str, Any] = {
+            "system_prompt": prompt,
+            "compact_prompt": compact,
+            "strategy": strategy,
+            "query_type": query_type,
+            "can_expand_tools": focused,
+            "initial_tools": allowed,
+            "allowed_tools": allowed,
+            "tool_call_count": 0,
+            "tool_execution_count": 0,
+            "tool_success_count": 0,
+            "tool_rounds": 0,
+            "tool_signature_counts": _count_executed_tool_signatures(messages),
+            "seen_call_ids": [
+                call["id"]
+                for msg in messages
+                if isinstance(msg, AIMessage)
+                for call in msg.tool_calls
+                if call.get("id")
+            ],
+            "external_handoff": False,
+            "synthesizing": False,
+            "token_cache": {},
+        }
+        # A persistent TUI thread also needs to discard old checkpoint history.
+        # Never compact a pending client handoff, or store transient strategies
+        # and nudges as part of the user's conversation.
+        if (
+            checkpointer is not None
+            and messages
+            and isinstance(messages[-1], HumanMessage)
+        ):
+            updates.update(
+                manage_context_node(
+                    {**state, "system_prompt": prompt},
+                    context_length=window,
+                    provider_type=provider_type,
+                    model=model_name,
+                    base_url=base_url,
+                )
             )
-            for tool_call in ai_message.tool_calls:
-                tool_id = tool_call.get("id", "unknown")
-                tool_name = tool_call.get("name", "unknown")
-                result.append(
-                    {
-                        "tool_call_id": tool_id,
-                        "role": "tool",
-                        "name": tool_name,
-                        "content": _max_tool_calls_reached_msg.format(
-                            limit=MAX_TOOL_CALLS
-                        ),
-                    }
+        return updates
+
+    async def agent_node(state: _GraphState) -> dict[str, Any]:
+        synthesizing = state.get("tool_call_count", 0) >= MAX_TOOL_CALLS
+        allowed = state.get("allowed_tools", all_names)
+        names = tuple(name for name in allowed if name in all_tools)
+        if synthesizing:
+            names = ()
+        prompt = state.get("system_prompt") or full_prompt
+        compact = state.get("compact_prompt") or short_prompt
+        cache = dict(state.get("token_cache", {}))
+        model, schema_tokens = await bindings.get(names)
+        while True:
+            messages = _model_messages(state, prompt, single_system)
+            try:
+                fitted = await asyncio.to_thread(
+                    fit_model_context,
+                    messages,
+                    context_length=window,
+                    schema_tokens=schema_tokens,
+                    output_reserve=reserve,
+                    provider_type=provider_type,
+                    model=model_name,
+                    base_url=base_url,
+                    token_cache=cache,
                 )
-            return {
-                "messages": result,
-                "tool_call_count": current_tool_count,
-            }
-
-        logger.info(
-            "[TOOL] TOOL_NODE: Processing %d tool calls", len(ai_message.tool_calls)
-        )
-
-        signature_counts = _count_executed_tool_signatures(state["messages"])
-
-        for tool_call in ai_message.tool_calls:
-            tool_name = tool_call["name"]
-            tool_args = tool_call.get("args", {})
-            tool_id = tool_call.get("id", "unknown")
-
-            signature = _tool_call_signature(tool_name, tool_args)
-            prior_executions = signature_counts.get(signature, 0)
-            if prior_executions >= _LOOP_DETECTION_MAX_PRIOR_EXECUTIONS:
-                logger.warning(
-                    "[TOOL_NODE] Loop detected: %s already executed %d times with "
-                    "identical args, blocking | signature=%s",
-                    tool_name,
-                    prior_executions,
-                    signature,
-                )
-                result.append(
-                    {
-                        "tool_call_id": tool_id,
-                        "role": "tool",
-                        "name": tool_name,
-                        "content": (
-                            f"{_REPEATED_CALL_BLOCKED_PREFIX}: '{tool_name}' already "
-                            f"returned identical results for these exact arguments "
-                            f"{prior_executions} times. Calling again will not change "
-                            "the output. Use a DIFFERENT tool (e.g. search_documents "
-                            "for document queries) or give your final answer with "
-                            "what you have."
-                        ),
-                    }
-                )
-                continue
-
-            if tool_name in _external_tool_names:
-                logger.info(
-                    "[TOOL] TOOL_NODE: External tool call detected: %s (id=%s). "
-                    "Returning marker for passthrough.",
-                    tool_name,
-                    tool_id,
-                )
-                result.append(
-                    {
-                        "tool_call_id": tool_id,
-                        "role": "tool",
-                        "name": tool_name,
-                        "content": f"[EXTERNAL_TOOL_CALL:{tool_name}]",
-                    }
-                )
-                continue
-
-            if tool_name not in allowed_tools:
-                logger.warning(
-                    "[TOOL] TOOL_NODE: Blocked disallowed tool %s (allowed: %s)",
-                    tool_name,
-                    sorted(allowed_tools),
-                )
-                result.append(
-                    {
-                        "tool_call_id": tool_id,
-                        "role": "tool",
-                        "name": tool_name,
-                        "content": (
-                            f"Error: Tool '{tool_name}' is not available "
-                            f"for this query type. Use only: "
-                            f"{', '.join(sorted(allowed_tools))}"
-                        ),
-                    }
-                )
-                continue
-
-            if tool_name in tools_by_name:
-                tool = tools_by_name[tool_name]
-                try:
-                    if isinstance(tool_args, str):
-                        tool_args = json.loads(tool_args)
-
-                    logger.info(
-                        "[TOOL] TOOL_NODE: Invoking %s (id=%s)", tool_name, tool_id
-                    )
-                    observation = await tool.ainvoke(tool_args)
-
-                    # JSON-serialize dict/list observations for richer content
-                    if isinstance(observation, (dict, list)):
-                        observation = json.dumps(observation, ensure_ascii=False)
-
-                    observation_str = str(observation)
-                    logger.info(
-                        "[TOOL] TOOL_NODE: %s returned %d chars",
-                        tool_name,
-                        len(observation_str),
-                    )
-
-                    if len(observation_str) > MAX_TOOL_RESULT_CHARS:
-                        observation = (
-                            observation_str[:MAX_TOOL_RESULT_CHARS]
-                            + f"\n\n[Result truncated to first {MAX_TOOL_RESULT_CHARS} characters for context efficiency]"  # noqa: E501
+                if state.get("tool_rounds") and not any(
+                    isinstance(msg, ToolMessage) for msg in fitted
+                ):
+                    # Retrying a lookup with its entire result batch missing
+                    # would just ask the same question again.
+                    raise ContextBudgetError("Latest tool batch cannot fit")
+                break
+            except ContextBudgetError:
+                if prompt != compact:
+                    prompt = compact
+                    continue
+                if smaller := _smaller_tool_set(state, names, conditional):
+                    names = smaller
+                    model, schema_tokens = await bindings.get(names)
+                    continue
+                return {
+                    "messages": [
+                        AIMessage(
+                            content="Konteks terlalu panjang. Persingkat pertanyaan "
+                            "atau gunakan model dengan jendela konteks lebih besar."
                         )
-                        logger.info(
-                            "[TOOL] TOOL_NODE: %s result truncated from %d to %d chars",
-                            tool_name,
-                            len(observation_str),
-                            MAX_TOOL_RESULT_CHARS,
-                        )
-                except Exception as e:
-                    logger.error("[TOOL] TOOL_NODE: %s failed: %s", tool_name, e)
-                    observation = f"Error: {str(e)}"
+                    ]
+                }
 
-                signature_counts[signature] = prior_executions + 1
-                result.append(
-                    {
-                        "tool_call_id": tool_id,
-                        "role": "tool",
-                        "name": tool_name,
-                        "content": observation,
-                    }
-                )
-            else:
-                logger.warning(
-                    "[TOOL] TOOL_NODE: Unknown tool %s (not in tools_by_name: %s)",
-                    tool_name,
-                    sorted(tools_by_name.keys()),
-                )
-                result.append(
-                    {
-                        "tool_call_id": tool_id,
-                        "role": "tool",
-                        "name": tool_name,
-                        "content": f"Error: Tool '{tool_name}' is not available.",
-                    }
-                )
-
-        logger.info("[TOOL] TOOL_NODE: Returning %d tool results", len(result))
+        metadata = {
+            "was_compacted": fitted != messages
+            or bool(state.get("context_metadata", {}).get("was_compacted")),
+            "original_count": len(messages),
+            "new_count": len(fitted),
+            "schema_tokens": schema_tokens,
+            "output_reserve": reserve,
+        }
+        try:
+            reply = await _invoke(model, fitted)
+        except asyncio.TimeoutError:
+            # Let the HTTP adapter mark an interrupted answer incomplete.
+            if current_request.get() is not None:
+                raise
+            reply = AIMessage(
+                content="Maaf, permintaan Anda memakan waktu terlalu lama untuk "
+                "diproses. Silakan coba lagi atau sederhanakan pertanyaan Anda."
+            )
+        if not reply.content and not reply.tool_calls:
+            reply = reply.model_copy(
+                update={
+                    "content": "Maaf, saya tidak dapat memproses permintaan Anda. "
+                    "Silakan coba lagi."
+                }
+            )
+        # add_messages replaces any message with the same ID. A provider that
+        # recycles response IDs must not overwrite a previous tool-call batch.
+        if reply.id and any(msg.id == reply.id for msg in state["messages"]):
+            reply = reply.model_copy(update={"id": None})
+        reply, seen = normalize_calls(reply, state.get("seen_call_ids", []))
         return {
-            "messages": result,
-            "tool_call_count": current_tool_count + len(ai_message.tool_calls),
+            "messages": [reply],
+            "seen_call_ids": seen,
+            "synthesizing": synthesizing,
+            "allowed_tools": list(names),
+            "system_prompt": prompt,
+            "context_metadata": metadata,
+            "token_cache": cache,
         }
 
-    def manage_context_with_length(state: AgentState) -> dict[str, Any]:
-        """Wrapper for manage_context_node with bound context_length."""
-        return manage_context_node(
-            state,
-            context_length=context_length,
-            provider_type=provider_type,
-            model=model_name,
-            base_url=base_url,
-        )
+    def after_model(state: _GraphState) -> str:
+        reply = state["messages"][-1]
+        return "tools" if isinstance(reply, AIMessage) and reply.tool_calls else END
 
-    def query_classification_node(state: AgentState) -> dict[str, Any]:
-        """Classify query and inject strategy into system prompt."""
-        messages = state["messages"]
-        if not messages:
-            return {"messages": [], "allowed_tools": list(all_tools.keys())}
-
-        # Find last human message
-        last_human: str | list[str | dict[str, Any]] | None = None
-        for msg in reversed(messages):
-            if isinstance(msg, HumanMessage) and msg.content:
-                last_human = msg.content
-                break
-
-        if not last_human:
-            return {"messages": [], "allowed_tools": list(all_tools.keys())}
-
-        query_text = str(last_human) if not isinstance(last_human, str) else last_human
-
-        try:
-            classifier = QueryClassifier()
-            classification = classifier.classify(query_text)
-
-            strategy_text = format_classification_for_prompt(classification)
-            allowed_tools = get_tools_for_classification(classification)
-
-            # Preserve conditionally-registered tools (e.g. OpenTerminal
-            # Shell Executor) that exist in
-            # all_tools but are not returned by the classifier. Without
-            # this, query_classification_node would override allowed_tools
-            # with only classifier-selected tools, dropping any tools that
-            # were added by create_agent conditionally (like sandbox tools),
-            # making the LLM unable to call them.
-            before = set(allowed_tools)
-            allowed_tools = _merge_allowed_tools(allowed_tools, conditional_tool_names)
-            added = set(allowed_tools) - before
-            if added:
-                logger.debug(
-                    "[CLASSIFICATION] Preserving conditionally-registered "
-                    "tools not in classifier output: %s",
-                    sorted(added),
-                )
-
-            strategy_msg = SystemMessage(content=strategy_text)
-            logger.info(
-                "query_classification: type=%s confidence=%.2f tools=%s query='%s...'",
-                classification.query_type.name,
-                classification.confidence,
-                allowed_tools,
-                last_human[:50],
+    async def tool_node(state: _GraphState) -> dict[str, Any]:
+        result = await dispatch(state, all_tools, external, parallel_reads)
+        rounds = state.get("tool_rounds", 0) + 1
+        result["tool_rounds"] = rounds
+        if state.get("can_expand_tools") and (
+            rounds >= 2
+            or any(
+                msg.status == "error" or msg.response_metadata.get("inconclusive")
+                for msg in result["messages"]
             )
-            return {
-                "messages": [cast(AnyMessage, strategy_msg)],
-                "allowed_tools": allowed_tools,
-            }
-
-        except Exception as e:
-            logger.warning("query_classification: failed - %s", e)
-            return {"messages": [], "allowed_tools": list(all_tools.keys())}
-
-    def _validate_tool_name_mapping() -> None:
-        """Warn if any tool name from classifier doesn't exist in all_tools."""
-        from esdc.chat.query_classifier import (
-            QueryClassification,
-            QueryType,
-            get_tools_for_classification,
-        )
-
-        classifier_tools: set[str] = set()
-        for qtype in QueryType:
-            classification = QueryClassification(
-                query_type=qtype,
-                confidence=0.9,
-                detected_entities={},
-                suggested_table=None,
-                suggested_columns=[],
-                reason="Validation",
+        ):
+            result.update(
+                can_expand_tools=False,
+                system_prompt=full_prompt,
+                allowed_tools=all_names,
+                strategy="Answer from the available evidence if sufficient. Otherwise "
+                "use relevant specialist tools to verify missing details.",
             )
-            for name in get_tools_for_classification(classification):
-                classifier_tools.add(name)
+        return result
 
-        missing = classifier_tools - set(all_tools.keys())
-        if missing:
-            logger.warning(
-                "[AGENT] Tool name mismatch: classifier references %s "
-                "but not found in @tool() decorators: %s",
-                missing,
-                sorted(all_tools.keys()),
-            )
+    def after_tools(state: _GraphState) -> str:
+        if state.get("external_handoff") or state.get("synthesizing"):
+            return END
+        return "agent"
 
-    _validate_tool_name_mapping()
-
-    # Build graph with query classification
     graph = (
-        StateGraph(AgentState)
+        StateGraph(_GraphState)
         .add_node("init", init_node)
-        .add_node("manage_context", manage_context_with_length)
-        .add_node("query_classification", query_classification_node)
         .add_node("agent", agent_node)
         .add_node("tools", tool_node)
         .add_edge(START, "init")
-        .add_edge("init", "manage_context")
-        .add_edge("manage_context", "query_classification")
-        .add_edge("query_classification", "agent")
-        .add_conditional_edges(
-            "agent",
-            should_continue,
-            {
-                "tools": "tools",
-                END: END,
-            },
-        )
-        .add_edge("tools", "agent")
+        .add_edge("init", "agent")
+        .add_conditional_edges("agent", after_model, ["tools", END])
+        .add_conditional_edges("tools", after_tools, ["agent", END])
     )
-
     return graph.compile(checkpointer=checkpointer)

@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 
 import yaml
@@ -65,16 +66,24 @@ def _load_skill(skill_dir: Path) -> Skill | None:
     )
 
 
-def discover_skills() -> list[Skill]:
-    """Scan skills/ subdirectories for skill.yaml files and load each skill."""
+@lru_cache(maxsize=4)
+def _load_skills(directory: Path) -> tuple[Skill, ...]:
     skills: list[Skill] = []
-    for entry in sorted(_SKILLS_DIR.iterdir()):
+    for entry in sorted(directory.iterdir()):
         if not entry.is_dir() or entry.name.startswith("_"):
             continue
         skill = _load_skill(entry)
         if skill is not None:
             skills.append(skill)
-    return skills
+    return tuple(skills)
+
+
+def discover_skills() -> list[Skill]:
+    """Load packaged skills once per worker, isolating callers' mutable lists."""
+    return [
+        replace(skill, triggers=list(skill.triggers))
+        for skill in _load_skills(_SKILLS_DIR)
+    ]
 
 
 def inject_skills_into_prompt(base_prompt: str, skills: list[Skill]) -> str:

@@ -83,7 +83,9 @@ def test_entity_fields_constant():
     assert ENTITY_FIELDS == ("wk_name", "field_name", "project_name")
 
 
-def test_update_entities_canonicalizes_and_stores_json_array(tmp_path):
+def test_update_entities_canonicalizes_and_stores_json_array(
+    tmp_path, local_embeddings
+):
     sqlite_path = _seed_sqlite(tmp_path)
     duckdb_path = _make_duckdb_mirror(tmp_path)
     resolver = FakeResolver(
@@ -114,7 +116,7 @@ def test_update_entities_canonicalizes_and_stores_json_array(tmp_path):
     assert mirrored == json.dumps(["Rokan", "Kampar"])
 
 
-def test_empty_cell_clears_to_null(tmp_path):
+def test_empty_cell_clears_to_null(tmp_path, local_embeddings):
     sqlite_path = _seed_sqlite(tmp_path, extra={"wk_name": '["Rokan"]'})
     resolver = FakeResolver()
 
@@ -220,7 +222,7 @@ def test_resolver_unavailable_rejects_save(tmp_path):
     assert _read_doc(sqlite_path, "D1")["wk_name"] is None
 
 
-def test_default_resolver_and_mirror_share_db_path(tmp_path):
+def test_default_resolver_and_mirror_share_db_path(tmp_path, local_embeddings):
     # Production lifecycle: resolver=None so the module opens its own
     # read-only DuckDB connection for EntityResolver, and the mirror then
     # needs a read-write connection to the SAME file. If the resolver
@@ -315,7 +317,7 @@ def test_mirror_failure_returns_warning_but_saves(tmp_path):
     assert _read_doc(sqlite_path, "D1")["wk_name"] == json.dumps(["Rokan"])
 
 
-def test_entity_save_reembeds_edited_documents(monkeypatch, tmp_path):
+def test_entity_save_reembeds_edited_documents(monkeypatch, tmp_path, local_embeddings):
     """The edited doc_ids are handed to the re-embed pass after commit."""
     from esdc.corpus.pipeline import CorpusReport
 

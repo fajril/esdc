@@ -1,8 +1,10 @@
 """Google Gemini provider implementation."""
 
 # Standard library
+import asyncio
 import logging
 import time
+from contextlib import ExitStack
 from typing import Any
 
 # Third-party
@@ -10,6 +12,7 @@ from langchain_google_genai import ChatGoogleGenerativeAI
 
 # Local
 from esdc.providers.base import Provider, ProviderConfig
+from esdc.providers.metadata import active_build, metadata_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -40,14 +43,25 @@ class GoogleProvider(Provider):
                 return 0
             import google.genai as genai
 
-            client = genai.Client(api_key=api_key)
-            for m in client.models.list():
-                m_name = m.name if m.name is not None else ""
-                if model in m_name or m_name in model:
-                    val = getattr(m, "input_token_limit", 0) or 0
-                    if val > 0:
-                        logger.debug("Google API context length: %s = %d", m.name, val)
-                        return int(val)
+            client = genai.Client(
+                api_key=api_key,
+                http_options={
+                    "base_url": base_url,
+                    "timeout": max(1, int(metadata_timeout() * 1000)),
+                    "retry_options": {"attempts": 1},
+                },
+            )
+            with ExitStack() as cleanup:
+                cleanup.callback(client.close)
+                if active_build.get() is not None:
+                    # The SDK constructs both transports even for a synchronous
+                    # lookup. The discovery worker has no running event loop.
+                    cleanup.callback(lambda: asyncio.run(client.aio.aclose()))
+                for m in client.models.list():
+                    if (m.name or "").removeprefix("models/") == model.removeprefix(
+                        "models/"
+                    ):
+                        return int(getattr(m, "input_token_limit", 0) or 0)
         except Exception:
             pass
         return 0
@@ -106,7 +120,9 @@ class GoogleProvider(Provider):
             temperature=temperature,
             **kwargs,
         )
-        val = cls.get_actual_context_length(model, api_key=effective_api_key)
+        val = cls.get_actual_context_length(
+            model, api_key=effective_api_key, base_url=kwargs.get("base_url")
+        )
         llm._esdc_context_length = val  # type: ignore[attr-defined]
         return llm
 

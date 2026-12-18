@@ -1,35 +1,40 @@
-from collections.abc import Callable, Sequence
-from typing import Any
+"""Provider registry. Import an SDK only when its provider is selected."""
 
-from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import BaseMessage
-from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.runnables import Runnable
-from langchain_core.tools import BaseTool
+from __future__ import annotations
 
-from esdc.providers.anthropic import AnthropicProvider
-from esdc.providers.azure_openai import AzureOpenAIProvider
+from collections.abc import Iterator, Mapping
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
+
 from esdc.providers.base import Provider, ProviderConfig
-from esdc.providers.deepseek import DeepSeekProvider
-from esdc.providers.google import GoogleProvider
-from esdc.providers.groq import GroqProvider
-from esdc.providers.ollama import OllamaProvider
-from esdc.providers.ollama_cloud import OllamaCloudProvider
-from esdc.providers.openai import OpenAIProvider
-from esdc.providers.openai_compatible import OpenAICompatibleProvider
-from esdc.providers.opencode import OpencodeProvider
+from esdc.providers.metadata import active_build
 
-PROVIDER_CLASSES: dict[str, type[Provider]] = {
-    "ollama": OllamaProvider,
-    "openai": OpenAIProvider,
-    "openai_compatible": OpenAICompatibleProvider,
-    "anthropic": AnthropicProvider,
-    "google": GoogleProvider,
-    "azure_openai": AzureOpenAIProvider,
-    "groq": GroqProvider,
-    "deepseek": DeepSeekProvider,
-    "ollama_cloud": OllamaCloudProvider,
-    "opencode": OpencodeProvider,
+if TYPE_CHECKING:
+    from langchain_core.language_models import BaseChatModel
+
+    from esdc.providers.anthropic import AnthropicProvider
+    from esdc.providers.azure_openai import AzureOpenAIProvider
+    from esdc.providers.deepseek import DeepSeekProvider
+    from esdc.providers.fallback import ProviderFallbackChatModel
+    from esdc.providers.google import GoogleProvider
+    from esdc.providers.groq import GroqProvider
+    from esdc.providers.ollama import OllamaProvider
+    from esdc.providers.ollama_cloud import OllamaCloudProvider
+    from esdc.providers.openai import OpenAIProvider
+    from esdc.providers.openai_compatible import OpenAICompatibleProvider
+    from esdc.providers.opencode import OpencodeProvider
+
+_CLASSES = {
+    "ollama": "OllamaProvider",
+    "openai": "OpenAIProvider",
+    "openai_compatible": "OpenAICompatibleProvider",
+    "anthropic": "AnthropicProvider",
+    "google": "GoogleProvider",
+    "azure_openai": "AzureOpenAIProvider",
+    "groq": "GroqProvider",
+    "deepseek": "DeepSeekProvider",
+    "ollama_cloud": "OllamaCloudProvider",
+    "opencode": "OpencodeProvider",
 }
 
 PROVIDER_NAMES: dict[str, str] = {
@@ -46,82 +51,34 @@ PROVIDER_NAMES: dict[str, str] = {
 }
 
 
-class ProviderFallbackChatModel(BaseChatModel):
-    """Chat model wrapper that tries configured providers in order."""
+class _ProviderRegistry(Mapping[str, type[Provider]]):
+    def __getitem__(self, key: str) -> type[Provider]:
+        name = _CLASSES[key]
+        return getattr(import_module(f".{key}", __name__), name)
 
-    models: list[BaseChatModel]
-    provider_names: list[str]
-    model_names: list[str]
-    last_provider_name: str | None = None
-    last_model_name: str | None = None
+    def __iter__(self) -> Iterator[str]:
+        return iter(_CLASSES)
 
-    @property
-    def _llm_type(self) -> str:
-        return "esdc-provider-fallback"
+    def __len__(self) -> int:
+        return len(_CLASSES)
 
-    def bind_tools(
-        self,
-        tools: Sequence[dict[str, Any] | type | Callable[..., Any] | BaseTool],
-        **kwargs: Any,
-    ) -> Runnable:
-        """Bind tools to each provider and return a fallback runnable."""
-        if not self.models:
-            raise ValueError("No provider models configured")
+    def __contains__(self, key: object) -> bool:
+        return key in _CLASSES
 
-        bound_models = [model.bind_tools(tools, **kwargs) for model in self.models]
-        if len(bound_models) == 1:
-            return bound_models[0]
-        return bound_models[0].with_fallbacks(bound_models[1:])
 
-    def _generate(
-        self,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: Any | None = None,
-        **kwargs: Any,
-    ) -> ChatResult:
-        if not (len(self.models) == len(self.provider_names) == len(self.model_names)):
-            raise ValueError(
-                "ProviderFallbackChatModel misconfigured: "
-                f"{len(self.models)} models, {len(self.provider_names)} provider "
-                f"names, {len(self.model_names)} model names"
-            )
-        last_error: Exception | None = None
-        for model, provider_name, model_name in zip(
-            self.models, self.provider_names, self.model_names, strict=True
-        ):
-            try:
-                message = model.invoke(messages, stop=stop, **kwargs)
-                self.last_provider_name = provider_name
-                self.last_model_name = model_name
-                return ChatResult(generations=[ChatGeneration(message=message)])
-            except Exception as exc:
-                last_error = exc
-        if last_error is not None:
-            raise last_error
-        raise ValueError("No provider models configured")
+PROVIDER_CLASSES = _ProviderRegistry()
 
-    async def _agenerate(
-        self,
-        messages: list[BaseMessage],
-        stop: list[str] | None = None,
-        run_manager: Any | None = None,
-        **kwargs: Any,
-    ) -> ChatResult:
-        last_error: Exception | None = None
-        for model, provider_name, model_name in zip(
-            self.models, self.provider_names, self.model_names, strict=False
-        ):
-            try:
-                message = await model.ainvoke(messages, stop=stop, **kwargs)
-                self.last_provider_name = provider_name
-                self.last_model_name = model_name
-                return ChatResult(generations=[ChatGeneration(message=message)])
-            except Exception as exc:
-                last_error = exc
-        if last_error is not None:
-            raise last_error
-        raise ValueError("No provider models configured")
+
+def __getattr__(name: str) -> Any:
+    """Preserve direct imports of the public provider classes."""
+    if name == "ProviderFallbackChatModel":
+        from esdc.providers.fallback import ProviderFallbackChatModel
+
+        return ProviderFallbackChatModel
+    for key, class_name in _CLASSES.items():
+        if name == class_name:
+            return PROVIDER_CLASSES[key]
+    raise AttributeError(name)
 
 
 def get_provider(provider_type: str) -> type[Provider] | None:
@@ -213,6 +170,10 @@ def _create_single_llm_from_config(
     if not provider_class:
         raise ValueError(f"Unknown provider type: {provider_type}")
 
+    build = active_build.get()
+    if build is not None:
+        build.select(config)
+
     provider_config = ProviderConfig(
         name=str(config.get("name") or provider_type),
         provider_type=provider_type,
@@ -231,6 +192,19 @@ def _create_single_llm_from_config(
         llm_kwargs["reasoning_effort"] = provider_config.reasoning_effort
     if config.get("temperature") is not None:
         llm_kwargs["temperature"] = config["temperature"]
+    if build is not None and provider_type in {
+        "openai",
+        "openai_compatible",
+        "azure_openai",
+        "deepseek",
+        "opencode",
+    }:
+        # A custom transport disables ChatOpenAI's automatic usage request.
+        # Older compatible endpoints may not implement stream_options.
+        if "stream_usage" in config:
+            llm_kwargs["stream_usage"] = config["stream_usage"]
+        elif provider_type in {"openai", "deepseek"}:
+            llm_kwargs["stream_usage"] = True
     if max_output_tokens or timeout_seconds:
         llm_kwargs.update(
             _bounded_llm_kwargs(
@@ -250,7 +224,36 @@ def _create_single_llm_from_config(
     object.__setattr__(llm, "_esdc_provider_type", provider_config.provider_type)
     object.__setattr__(llm, "_esdc_model_name", provider_config.model)
     object.__setattr__(llm, "_esdc_base_url", provider_config.base_url)
+    if max_output_tokens:
+        object.__setattr__(llm, "_esdc_max_output_tokens", max_output_tokens)
     return llm
+
+
+def _clamp_server_output(
+    llm: BaseChatModel, models: list[BaseChatModel], requested: int
+) -> None:
+    """Reserve at most a quarter of the smallest usable provider window."""
+    # The fallback wrapper reports the minimum over all usable branches.
+    window = getattr(llm, "_esdc_context_length", None)
+    cap = requested
+    if isinstance(window, int) and window > 0:
+        cap = max(1, min(requested, window // 4))
+    object.__setattr__(llm, "_esdc_max_output_tokens", cap)
+    if cap == requested:
+        return
+    for model in models:
+        # Constructor aliases (e.g. max_completion_tokens) can differ
+        # from the fields used by the SDK when building the request.
+        for name in (
+            "max_tokens",
+            "max_completion_tokens",
+            "max_tokens_to_sample",
+            "max_output_tokens",
+            "num_predict",
+        ):
+            if hasattr(model, name):
+                setattr(model, name, cap)
+        object.__setattr__(model, "_esdc_max_output_tokens", cap)
 
 
 def create_llm_from_config(
@@ -284,6 +287,10 @@ def create_llm_from_config(
             provider_names.append(str(cfg.get("name") or cfg.get("provider_type")))
             model_names.append(str(cfg.get("model") or ""))
         except Exception as exc:
+            build = active_build.get()
+            if build is not None:
+                # A transient error must not pin the server to a fallback.
+                build.retry_later()
             provider_name = str(cfg.get("name") or cfg.get("provider_type") or "?")
             errors.append(f"{provider_name}: {exc}")
 
@@ -292,13 +299,21 @@ def create_llm_from_config(
         raise ValueError(f"Failed to create any provider LLM: {detail}")
 
     if len(llms) == 1:
-        return llms[0]
+        llm = llms[0]
+    else:
+        from esdc.providers.fallback import ProviderFallbackChatModel
 
-    return ProviderFallbackChatModel(
-        models=llms,
-        provider_names=provider_names,
-        model_names=model_names,
-    )
+        llm = ProviderFallbackChatModel(
+            models=llms,
+            provider_names=provider_names,
+            model_names=model_names,
+        )
+
+    # Only this factory owns these fresh instances. Never adjust a model
+    # returned by a custom adapter or already leased by another request.
+    if active_build.get() is not None and max_output_tokens:
+        _clamp_server_output(llm, llms, max_output_tokens)
+    return llm
 
 
 __all__ = [

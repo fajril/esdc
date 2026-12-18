@@ -1,21 +1,15 @@
 """SSE event payload builders for streaming responses."""
 
-# Standard library
 import copy
-import json
 import time
 from typing import Any
 
-# Local
+from esdc.server.stream_utils import MAX_DELTA_BYTES, SSE_LINE_BYTE_LIMIT, encode_json
 
-# aiohttp-based SSE clients (e.g. Open WebUI) reject any single stream line
-# longer than 131072 bytes (2x the 64 KiB StreamReader read buffer).
-SSE_LINE_BYTE_LIMIT = 131_072
-# Budget for the serialized output list in terminal events, leaving headroom
-# for the event envelope, the "data: " prefix, and JSON string escaping.
-MAX_SSE_EVENT_BYTES = 100_000
-# Cap for tool-result text embedded in function_call_output items. The LLM
-# consumes the full result internally; the SSE copy is display/citation only.
+# Budget for terminal output, before checking the complete event on the wire.
+MAX_SSE_EVENT_BYTES = MAX_DELTA_BYTES
+# The model receives a separate, smaller observation. This copy is for
+# display and citations in function_call_output items.
 MAX_TOOL_RESULT_TEXT_CHARS = 40_000
 TRUNCATION_SUFFIX = "... [truncated]"
 # Stub length used when slimming oversized terminal events.
@@ -48,68 +42,136 @@ def create_function_call_output_item(
     }
 
 
-def _output_byte_size(output: list[dict[str, Any]]) -> int:
-    return len(json.dumps(output).encode("utf-8"))
+def _fits(output: list[dict[str, Any]], max_bytes: int) -> bool:
+    # Count brackets and commas; stop before serializing a whole tool history.
+    size = 2 + max(0, len(output) - 1)
+    for item in output:
+        size += len(encode_json(item))
+        if size > max_bytes:
+            return False
+    return size <= max_bytes
+
+
+def _omit_arguments(item: dict[str, Any]) -> None:
+    # A JSON prefix is neither executable nor safe to treat as an empty call.
+    # The complete string is available in function_call_arguments.delta.
+    item["arguments"] = ""
+    item["arguments_omitted"] = True
+
+
+def _shorten_parts(item: dict[str, Any], field: str) -> None:
+    parts = item.get(field, [])
+    if isinstance(parts, str):
+        item[field] = _truncate(parts, _SLIM_TEXT_CHARS)
+    elif isinstance(parts, list):
+        for part in parts:
+            if isinstance(part, dict) and isinstance(part.get("text"), str):
+                part["text"] = _truncate(part["text"], _SLIM_TEXT_CHARS)
 
 
 def slim_output_items(
     output: list[dict[str, Any]],
     max_bytes: int = MAX_SSE_EVENT_BYTES,
 ) -> list[dict[str, Any]]:
-    """Shrink bulky non-message fields until output fits within max_bytes.
+    """Bound the repeated output snapshot, preserving IDs and the final answer.
 
-    Terminal events (response.completed / response.incomplete) re-send the
-    full accumulated output as one SSE line; over long agent runs this can
-    exceed what streaming clients will read. Truncates, in order:
-    function_call_output texts, reasoning summaries, function_call arguments.
-    Message text is never touched -- it is what the user sees. Returns the
-    input unchanged when it already fits; never mutates the input.
+    The client already has the deltas and item events. Prefer shortening display
+    copies of tool results and reasoning before omitting large argument strings
+    or shortening message text. Never mutate the originals or renumber items.
     """
-    if _output_byte_size(output) <= max_bytes:
+    if _fits(output, max_bytes):
         return output
 
     slimmed = copy.deepcopy(output)
+    for field in ("output", "summary"):
+        matching = [item for item in slimmed if field in item]
+        for item in matching:
+            _shorten_parts(item, field)
+        if matching and _fits(slimmed, max_bytes):
+            return slimmed
 
-    fco_fields: list[tuple[dict[str, Any], str]] = []
-    reasoning_fields: list[tuple[dict[str, Any], str]] = []
-    args_fields: list[tuple[dict[str, Any], str]] = []
-    for item in slimmed:
-        item_type = item.get("type")
-        if item_type == "function_call_output":
-            for part in item.get("output", []):
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    fco_fields.append((part, "text"))
-        elif item_type == "reasoning":
-            for part in item.get("summary", []):
-                if isinstance(part, dict) and isinstance(part.get("text"), str):
-                    reasoning_fields.append((part, "text"))
-        elif item_type == "function_call" and isinstance(item.get("arguments"), str):
-            args_fields.append((item, "arguments"))
+    calls = [
+        item for item in slimmed if len(item.get("arguments") or "") > _SLIM_TEXT_CHARS
+    ]
+    for item in calls:
+        _omit_arguments(item)
+    if calls and _fits(slimmed, max_bytes):
+        return slimmed
 
-    for fields in (fco_fields, reasoning_fields, args_fields):
-        for container, key in fields:
-            container[key] = _truncate(container[key], _SLIM_TEXT_CHARS)
-        if _output_byte_size(slimmed) <= max_bytes:
-            break
-    return slimmed
+    messages = [i for i, item in enumerate(slimmed) if item.get("type") == "message"]
+    for index in messages[:-1]:
+        _shorten_parts(slimmed[index], "content")
+    if len(messages) > 1 and _fits(slimmed, max_bytes):
+        return slimmed
+
+    # Even the previews can overflow on a long run. Prefer the full final
+    # message and references to previously delivered items over previews.
+    references = [
+        {k: v for k, v in item.items() if k in ("id", "type", "status", "call_id")}
+        for item in slimmed
+    ]
+    if messages:
+        last = messages[-1]
+        reference = references[last]
+        references[last] = slimmed[last]
+        if len(references) > 1 and _fits(references, max_bytes):
+            return references
+        _shorten_parts(slimmed[last], "content")
+        if _fits(slimmed, max_bytes):
+            return slimmed
+        if _fits(references, max_bytes):
+            return references
+        references[last] = reference
+    return references if _fits(references, max_bytes) else []
+
+
+def _shorten_snapshot(event: dict[str, Any], budget: int) -> dict[str, Any]:
+    """Make a bounded copy of a large, repeated non-delta payload."""
+    if "response" in event:
+        response = dict(event["response"])
+        snapshot = {**event, "response": response}
+        output = response.pop("output", [])
+        response["output"] = []
+        response["model"] = _truncate(response.get("model", ""), _SLIM_TEXT_CHARS)
+        if error := response.get("error"):
+            response["error"] = {
+                **error,
+                "message": _truncate(error.get("message", ""), _SLIM_TEXT_CHARS),
+            }
+        available = budget - len(encode_json(snapshot)) + 2  # replace the empty []
+        response["output"] = slim_output_items(output, available)
+        return snapshot
+
+    snapshot = copy.deepcopy(event)
+    if "item" in snapshot:
+        item = snapshot["item"]
+        for field in ("output", "summary", "content"):
+            _shorten_parts(item, field)
+        if item.get("arguments"):
+            _omit_arguments(item)
+    elif "arguments" in snapshot:
+        _omit_arguments(snapshot)
+    else:
+        part = snapshot.get("part", snapshot)
+        if "text" in part:
+            part["text"] = _truncate(part["text"], _SLIM_TEXT_CHARS)
+    return snapshot
 
 
 def format_sse_event(event: dict[str, Any]) -> str:
-    r"""Format an event dict as an SSE string.
+    """Serialize one event, checking the entire UTF-8 frame including delimiters.
 
-    Per Open Responses spec:
-    - event field MUST match the type in the event body
-    - data is JSON-encoded
-    - Terminal event is literal [DONE]
-
-    Args:
-        event: Event dictionary with 'type' field
-
-    Returns:
-        SSE-formatted string: "event: <type>\ndata: <json>\n\n"
+    Split deltas before assigning sequence numbers. Only repeated snapshots
+    may be shortened here; never cut the serialized JSON or a live delta.
     """
-    event_type = event.get("type", "unknown")
-    return f"event: {event_type}\ndata: {json.dumps(event)}\n\n"
+    prefix = f"event: {event.get('type', 'unknown')}\ndata: "
+    budget = SSE_LINE_BYTE_LIMIT - len(prefix.encode()) - 2
+    data = encode_json(event)
+    if len(data) > budget:
+        data = encode_json(_shorten_snapshot(event, budget))
+        if len(data) > budget:
+            raise ValueError("SSE event exceeds the UTF-8 byte limit")
+    return f"{prefix}{data.decode()}\n\n"
 
 
 # =============================================================================
@@ -470,7 +532,7 @@ def create_non_streaming_response(
         "object": "response",
         "created_at": time.time(),
         "model": model,
-        "status": "failed" if error else "completed",
+        "status": ("incomplete" if output else "failed") if error else "completed",
         "output": output,
         "usage": usage,
     }

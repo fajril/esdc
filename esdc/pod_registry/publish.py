@@ -13,6 +13,7 @@ import pandas as pd
 import yaml
 
 from esdc.configs import Config
+from esdc.data_cache import bump_data_revision
 from esdc.dbmanager import get_duckdb_connection
 from esdc.loaders import (
     _METADATA_TABLE,
@@ -397,12 +398,15 @@ def publish_pod_registry(
     conn = get_duckdb_connection(target, read_only=False)
     try:
         results = _publish_registry_tables(conn, sqlite_path, target)
+        if db_path is not None:
+            bump_data_revision(target)
         conn.execute("CHECKPOINT")
     finally:
         conn.close()
 
-    from esdc.chat.tools import invalidate_tool_cache, reset_sql_cache
+    if db_path is None:
+        from esdc.chat.tools import invalidate_tool_cache, reset_sql_cache
 
-    reset_sql_cache()
-    invalidate_tool_cache()
+        reset_sql_cache()
+        invalidate_tool_cache()
     return results

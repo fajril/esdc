@@ -10,8 +10,9 @@ from pydantic import BaseModel, Field
 class Message(BaseModel):
     """Chat message model."""
 
-    role: Literal["system", "user", "assistant", "tool"]
+    role: Literal["system", "developer", "user", "assistant", "tool"]
     content: str | None = None
+    reasoning_content: str | None = None
     name: str | None = None
     tool_calls: list[dict] | None = None
     tool_call_id: str | None = None
@@ -26,6 +27,7 @@ class ChatCompletionRequest(BaseModel):
     stream: bool = Field(default=False, description="Whether to stream the response")
     temperature: float | None = Field(default=None, ge=0, le=2)
     max_tokens: int | None = Field(default=None, ge=1)
+    max_completion_tokens: int | None = Field(default=None, ge=1)
     top_p: float | None = Field(default=1, ge=0, le=1)
     frequency_penalty: float | None = Field(default=0, ge=-2, le=2)
     presence_penalty: float | None = Field(default=0, ge=-2, le=2)

@@ -1,11 +1,14 @@
 """OpenAI-compatible provider implementation."""
 
+from contextlib import closing
 from typing import Any
 
 from langchain_openai import ChatOpenAI
 from openai import OpenAI
 
 from esdc.providers.base import Provider, ProviderConfig
+from esdc.providers.clients import openai_chat
+from esdc.providers.metadata import metadata_timeout
 
 
 class OpenAICompatibleProvider(Provider):
@@ -85,15 +88,15 @@ class OpenAICompatibleProvider(Provider):
                 "reasoning_effort": reasoning_effort,
             }
 
-        llm = ChatOpenAI(
+        llm = openai_chat(
+            ChatOpenAI,
             model=model,
             base_url=base_url,
             api_key=api_key or "none",  # type: ignore[arg-type]
             temperature=temperature,
             **kwargs,
         )
-        # Attach metadata (fallback to zero; agent will use static dict if needed)
-        val = cls.get_context_length_from_api(model, api_key=api_key, base_url=base_url)
+        val = cls.get_actual_context_length(model, api_key=api_key, base_url=base_url)
         llm._esdc_context_length = val  # type: ignore[attr-defined]
         return llm
 
@@ -114,12 +117,18 @@ class OpenAICompatibleProvider(Provider):
         try:
             if not base_url:
                 return 0
-            client = OpenAI(base_url=base_url, api_key=api_key or "none")
-            for m in client.models.list():
-                if m.id == model:
-                    ctx = cls._extract_context_length(m)
-                    if ctx > 0:
-                        return ctx
+            client = OpenAI(
+                base_url=base_url,
+                api_key=api_key or "none",
+                timeout=metadata_timeout(),
+                max_retries=0,
+            )
+            with closing(client):
+                for m in client.models.list():
+                    if m.id == model:
+                        ctx = cls._extract_context_length(m)
+                        if ctx > 0:
+                            return ctx
         except Exception:
             pass
         return 0

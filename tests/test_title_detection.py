@@ -2,9 +2,15 @@
 
 # ruff: noqa: D103
 
+import json
+
+from esdc.server.responses_events import SSE_LINE_BYTE_LIMIT
 from esdc.server.title_detection import (
     create_ancillary_chat_response,
+    create_ancillary_chat_stream_chunks,
+    create_tags_stream_events,
     create_tags_sync_response,
+    create_title_stream_events,
     create_title_sync_response,
     extract_user_query,
     get_ancillary_type,
@@ -148,6 +154,34 @@ def test_get_ancillary_type_other():
 
 def test_get_ancillary_type_non_ancillary():
     assert get_ancillary_type("normal query") is None
+
+
+def test_get_ancillary_type_ignores_history():
+    task = "### Task: Generate tags.\n<chat_history>\nUSER: title?\n</chat_history>"
+    assert get_ancillary_type(task) == "tags"
+    assert extract_user_query(task) == "title?"
+
+
+def test_ancillary_streams_use_bounded_protocol_events():
+    content = "中\x00🛢" * 24_000
+    for create in (create_title_stream_events, create_tags_stream_events):
+        events = create(content, "resp_same_id")
+        assert all(len(event.encode()) <= SSE_LINE_BYTE_LIMIT for event in events)
+        payloads = [json.loads(event.split("data: ", 1)[1]) for event in events]
+        assert payloads[0]["type"] == "response.created"
+        assert payloads[-1]["type"] == "response.completed"
+        assert payloads[-1]["response"]["id"] == "resp_same_id"
+        assert "".join(p.get("delta", "") for p in payloads) == content
+        assert [p["sequence_number"] for p in payloads] == list(
+            range(1, len(payloads) + 1)
+        )
+    chunks = create_ancillary_chat_stream_chunks(content)
+    assert all(
+        len(f"data: {chunk}\n\n".encode()) <= SSE_LINE_BYTE_LIMIT for chunk in chunks
+    )
+    choices = [json.loads(chunk)["choices"][0] for chunk in chunks]
+    assert choices[-1]["finish_reason"] == "stop"
+    assert "".join(c["delta"].get("content", "") for c in choices) == content
 
 
 def test_extract_user_query():

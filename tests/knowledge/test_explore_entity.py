@@ -47,6 +47,41 @@ def test_not_available_before_learn(mock_graph):
     assert "esdc corpus learn" in out["message"]
 
 
+def test_live_graph_rebuilds_after_knowledge_and_database_updates(
+    tmp_path, monkeypatch
+):
+    """A prior negative graph lookup must not survive a learn or publish."""
+    from esdc.chat.tools import _get_instance_graph
+    from esdc.configs import Config
+    from esdc.data_cache import bump_data_revision
+    from esdc.pod_registry.store import get_esdc_sqlite_path
+
+    monkeypatch.setattr(Config, "get_db_dir", lambda: tmp_path)
+    monkeypatch.setattr(Config, "get_db_file", lambda: tmp_path / "data.duckdb")
+    with patch(
+        "esdc.chat.domain_knowledge.instance_graph.InstanceGraphManager",
+        side_effect=lambda **kwargs: object(),
+    ) as constructor:
+        first = _get_instance_graph()
+        assert _get_instance_graph() is first
+        bump_data_revision(get_esdc_sqlite_path())
+        learned = _get_instance_graph()
+        assert learned is not first
+        bump_data_revision()
+        assert _get_instance_graph() is not learned
+        assert constructor.call_count == 3
+
+
+def test_exploring_without_knowledge_does_not_create_sqlite(tmp_path, monkeypatch):
+    from esdc.chat.tools import _get_knowledge_context
+    from esdc.configs import Config
+
+    monkeypatch.setattr(Config, "get_db_dir", lambda: tmp_path)
+    monkeypatch.setattr(Config, "get_chat_db_path", lambda: tmp_path / "missing.duckdb")
+    assert _get_knowledge_context("pod", "PL-0") == (None, [])
+    assert not list(tmp_path.iterdir())
+
+
 @patch("esdc.chat.tools._get_knowledge_context")
 @patch("esdc.chat.tools._get_instance_graph")
 def test_success_bundles_dossier_neighbors_claims(mock_graph, mock_ctx):

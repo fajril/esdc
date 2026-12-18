@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import duckdb
@@ -44,6 +47,109 @@ def test_internal_batch_maps_each_text():
     with patch.object(emb, "_get_model", return_value=_fake_model()):
         out = emb.InternalEmbedder().generate_embeddings_batch(["a", "b"])
     assert out == [[0.1, 0.2, 0.3], [0.1, 0.2, 0.3]]
+
+
+def test_warmup_uses_shared_model_and_measures_lock_wait(monkeypatch):
+    model = _fake_model()
+    monkeypatch.setattr(emb, "_model", model)
+    observe = MagicMock()
+    monkeypatch.setattr(emb.metrics, "observe", observe)
+    emb.warmup_embeddings()
+    model.embed.assert_called_once_with(emb.PROBE_TEXT)
+    assert observe.called
+    for call in observe.call_args_list:
+        name, ms = call.args
+        assert name == "embed_queue_ms"
+        assert ms >= 0
+
+
+def test_embedding_admission_bounded_during_load_and_released_on_error(monkeypatch):
+    started = threading.Event()
+    resume = threading.Event()
+
+    def load():
+        started.set()
+        assert resume.wait(timeout=5)
+        raise RuntimeError("failed to load")
+
+    monkeypatch.setattr(emb, "_embedding_slots", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(emb, "_get_model", load)
+    backend = emb.InternalEmbedder()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        work = pool.submit(backend.generate_embedding, "one")
+        try:
+            assert started.wait(timeout=5)
+            with pytest.raises(emb.EmbeddingBusyError):
+                backend.generate_embeddings_batch(["two"])
+            assert backend.generate_embeddings_batch([]) == []
+        finally:
+            resume.set()
+        with pytest.raises(RuntimeError, match="failed to load"):
+            work.result(timeout=5)
+
+    model = _fake_model()
+    monkeypatch.setattr(emb, "_get_model", lambda: model)
+    assert backend.generate_embeddings_batch(["three"]) == [[0.1, 0.2, 0.3]]
+    model.embed.side_effect = ValueError("failed to embed")
+    with pytest.raises(ValueError, match="failed to embed"):
+        backend.generate_embedding("four")
+    monkeypatch.setattr(emb, "_get_model", _fake_model)
+    assert backend.generate_embedding("five") == [0.1, 0.2, 0.3]
+
+
+def test_queued_embedding_never_uses_model_closed_during_shutdown(monkeypatch):
+    model = _fake_model()
+    monkeypatch.setattr(emb, "_get_model", lambda: model)
+    monkeypatch.setattr(emb, "_closing", True)
+    with pytest.raises(RuntimeError, match="shutdown"):
+        emb.InternalEmbedder().generate_embedding("one")
+    model.embed.assert_not_called()
+
+
+def test_expired_worker_skips_native_inference_after_waiting(monkeypatch):
+    from esdc import sql_worker
+
+    model = _fake_model()
+    monkeypatch.setattr(emb, "_get_model", lambda: model)
+    check = MagicMock(side_effect=[None, TimeoutError])
+    monkeypatch.setattr(sql_worker, "check_cancelled", check)
+    with pytest.raises(TimeoutError):
+        emb.InternalEmbedder().generate_embedding("expired")
+    model.embed.assert_not_called()
+
+
+@pytest.mark.parametrize("lock", ["_infer_lock", "_load_lock"])
+async def test_cancel_queued_embedding_releases_reader_while_model_busy(
+    monkeypatch, tmp_path, lock
+):
+    from esdc.dbmanager import get_duckdb_connection
+    from esdc.sql_worker import run_sql_worker
+
+    path = str(tmp_path / "db.duckdb")
+    duckdb.connect(path).close()
+    model = _fake_model()
+    monkeypatch.setattr(emb, "_model", model)
+    busy = threading.Lock()
+    monkeypatch.setattr(emb, lock, busy)
+    started, closed = threading.Event(), threading.Event()
+
+    def work():
+        try:
+            with get_duckdb_connection(path):
+                started.set()
+                emb.InternalEmbedder().generate_embedding("cancel")
+        finally:
+            closed.set()
+
+    with busy:
+        task = asyncio.create_task(run_sql_worker(work, timeout=10))
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(closed.wait, 2)
+        duckdb.connect(path).close()
+    model.embed.assert_not_called()
 
 
 def test_corpus_shim_reexports_same_objects():

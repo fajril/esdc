@@ -5,82 +5,24 @@
 import asyncio
 import json
 import logging
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from contextlib import contextmanager
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
-from pathlib import Path
 from typing import Any
 
-# Configure logging FIRST - before any other imports that might use logging
-# Log location: ~/.esdc/logs/
-log_dir = Path.home() / ".esdc" / "logs"
-log_dir.mkdir(parents=True, exist_ok=True)
-log_file = log_dir / "esdc_chat.log"
-
-# Import Config for logging configuration
-# Note: This is safe because configs.py doesn't import from chat/
-from esdc.configs import Config  # noqa: E402
-
-# Get logging configuration
-log_config = Config.get_logging_config()
-chat_level_str = log_config.get("chat", {}).get("level", "WARNING").upper()
-file_config = log_config.get("file", {})
-
-# Configure esdc.chat logger
-logger = logging.getLogger("esdc.chat")
-
-if chat_level_str == "0":
-    # Disable logging completely
-    logging.disable(logging.CRITICAL)
-else:
-    # Parse log level
-    chat_level = getattr(logging, chat_level_str, logging.WARNING)
-
-    # Rotating file handler: from config or defaults
-    max_size = 10 * 1024 * 1024  # Default 10MB
-    backup_count = 5  # Default 5 backups
-    if file_config.get("max_size"):
-        # Parse size string like '10MB'
-        size_str = file_config["max_size"].upper().strip()
-        for suffix, multiplier in [("KB", 1024), ("MB", 1024**2), ("GB", 1024**3)]:
-            if size_str.endswith(suffix):
-                max_size = int(size_str[: -len(suffix)]) * multiplier
-                break
-
-    if file_config.get("backup_count"):
-        backup_count = file_config["backup_count"]
-
-    file_handler = RotatingFileHandler(
-        log_file,
-        maxBytes=max_size,
-        backupCount=backup_count,
-    )
-    file_handler.setLevel(logging.DEBUG)
-    file_handler.setFormatter(
-        logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s")
-    )
-
-    logger.setLevel(chat_level)
-    logger.addHandler(file_handler)
-    logger.propagate = False  # Critical: prevent logs from propagating to root logger
-
-    logger.info(f"ESDC Chat starting, log file: {log_file}")
-
-# Suppress verbose httpcore and markdown_it logs (only show WARNING+)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
-logging.getLogger("markdown_it").setLevel(logging.WARNING)
-
 # Third-party
-from langchain_core.language_models import BaseChatModel  # noqa: E402
-from langchain_core.runnables import Runnable  # noqa: E402
-from langgraph.checkpoint.base import BaseCheckpointSaver  # noqa: E402
-from textual.app import App, ComposeResult  # noqa: E402
-from textual.binding import Binding  # noqa: E402
-from textual.containers import Horizontal  # noqa: E402
-from textual.widgets import TextArea  # noqa: E402
+from langchain_core.language_models import BaseChatModel
+from langchain_core.runnables import Runnable
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal
+from textual.widgets import TextArea
 
-from esdc.chat.media import extract_image_urls  # noqa: E402
-from esdc.chat.widgets import (  # noqa: F401,E402  (re-exported for tests/back-compat)
+from esdc.chat.media import extract_image_urls
+from esdc.chat.tool_registry import canonical_tool_name
+from esdc.chat.widgets import (  # noqa: F401 (re-exported for tests/back-compat)
     ChatInput,
     ChatMessage,
     ChatPanel,
@@ -94,14 +36,57 @@ from esdc.chat.widgets import (  # noqa: F401,E402  (re-exported for tests/back-
     ThinkingIndicator,
     ToolTimeline,
 )
+from esdc.configs import Config
+from esdc.logging_utils import log_level, parse_size
+
+logger = logging.getLogger("esdc.chat")
+
+
+@contextmanager
+def chat_logging() -> Iterator[None]:
+    """Keep terminal logging local to a running `esdc chat` command."""
+    config = Config.get_logging_config()
+    level = log_level(str(config.get("chat", {}).get("level", "WARNING")))
+    options = config.get("file", {})
+    handler: logging.Handler
+    if level > logging.CRITICAL or not options.get("enabled", True):
+        handler = logging.NullHandler()
+    else:
+        directory = Config.get_config_dir() / "logs"
+        directory.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(
+            directory / "esdc_chat.log",
+            maxBytes=parse_size(options.get("max_size") or "10MB"),
+            backupCount=options.get("backup_count", 5),
+            encoding="utf-8",
+        )
+        handler.setLevel(level)
+        handler.setFormatter(
+            logging.Formatter("%(asctime)s | %(levelname)-8s | %(name)s | %(message)s")
+        )
+
+    previous = logger.handlers, logger.propagate, logger.level
+    libraries = [logging.getLogger(name) for name in ("httpcore", "markdown_it")]
+    levels = {lib: lib.level for lib in libraries}
+    try:
+        logger.handlers = [handler]
+        logger.propagate = False
+        logger.setLevel(level)
+        for lib in libraries:
+            lib.setLevel(max(lib.getEffectiveLevel(), logging.WARNING))
+        yield
+    finally:
+        logger.handlers, logger.propagate, old_level = previous
+        logger.setLevel(old_level)
+        for lib, old_level in levels.items():
+            lib.setLevel(old_level)
+        handler.close()
+
 
 MAX_QUERY_HISTORY = 5
 TOOLS_LIST = ["execute_sql", "get_schema", "list_tables"]
 
-# Tools register with LangChain display names (e.g. @tool("SQL Executor")),
-# not their python function names — those display names are what actually
-# show up in tool_calls[].name / tool_result "tool" fields at runtime. Keep
-# the python names too for backward compatibility with older agent builds.
+# Accept provider identifiers and display names from older histories.
 _SQL_EXECUTOR_NAMES = {"SQL Executor", "execute_sql"}
 _DATA_TOOL_NAMES = _SQL_EXECUTOR_NAMES | {"Simple Data Query", "simple_data_query"}
 
@@ -609,7 +594,7 @@ class ESDCChatApp(App):
                     self._render_dirty = True
 
         elif chunk_type == "tool_call":
-            tool_name = chunk.get("tool", "")
+            tool_name = canonical_tool_name(chunk.get("tool", ""))
             tool_args = chunk.get("args", {})
 
             sql_query = ""
@@ -637,7 +622,7 @@ class ESDCChatApp(App):
 
         elif chunk_type == "tool_result":
             result = chunk.get("result", "")
-            tool_name = chunk.get("tool", "")
+            tool_name = canonical_tool_name(chunk.get("tool", ""))
 
             logger.info(
                 "[TOOL] TOOL_RESULT: tool=%s, result_len=%d",

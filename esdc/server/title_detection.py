@@ -10,9 +10,10 @@ Two types of ancillary requests:
 - Tags: "Generate 1-3 broad tags categorizing..."
 """
 
-import json
 import time
 import uuid
+
+from esdc.server.message_utils import get_field
 
 
 def is_ancillary_request(input_messages: str | list) -> bool:
@@ -53,7 +54,8 @@ def get_ancillary_type(input_messages: str | list) -> str | None:
     if not text or not text.strip().startswith("### Task:"):
         return None
 
-    lower = text.lower()
+    # A title mentioned in chat history must not change a tag request.
+    lower = text[:4096].lower().partition("user:")[0].partition("<chat_history>")[0]
     if "title" in lower:
         return "title"
     if "tag" in lower:
@@ -96,7 +98,7 @@ def extract_user_query(input_messages: str | list) -> str:
             query = text_after[: min(end_positions)].strip()
             query = query.replace("</chat_history>", "").strip()
             return query
-        return text_after.strip()
+        return text_after.replace("</chat_history>", "").strip()
 
     return text
 
@@ -108,33 +110,15 @@ def extract_user_query_from_title_request(input_messages: str | list) -> str:
 
 def create_title_sync_response(title: str, response_id: str) -> dict:
     """Create a non-streaming Responses API response for title generation."""
-    msg_id = f"msg_{uuid.uuid4().hex[:24]}"
-    return {
-        "id": response_id,
-        "object": "response",
-        "created_at": time.time(),
-        "model": "iris",
-        "status": "completed",
-        "output": [
-            {
-                "type": "message",
-                "id": msg_id,
-                "status": "completed",
-                "role": "assistant",
-                "content": [
-                    {
-                        "type": "output_text",
-                        "text": title,
-                    }
-                ],
-            }
-        ],
-        "usage": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
-    }
+    return _ancillary_response(title, response_id)
 
 
 def create_tags_sync_response(tags: str, response_id: str) -> dict:
     """Create a non-streaming Responses API response for tag generation."""
+    return _ancillary_response(tags, response_id)
+
+
+def _ancillary_response(text: str, response_id: str) -> dict:
     msg_id = f"msg_{uuid.uuid4().hex[:24]}"
     return {
         "id": response_id,
@@ -151,7 +135,7 @@ def create_tags_sync_response(tags: str, response_id: str) -> dict:
                 "content": [
                     {
                         "type": "output_text",
-                        "text": tags,
+                        "text": text,
                     }
                 ],
             }
@@ -206,76 +190,37 @@ def create_ancillary_chat_stream_chunks(content: str) -> list[str]:
 
     Returns a list of JSON-encoded chunk strings.
     """
-    chunk_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
-    chunks = []
+    from esdc.server.agent_wrapper import _encode_chunks, create_openai_chunk
 
-    content_chunk = {
-        "id": chunk_id,
-        "object": "chat.completion.chunk",
-        "created": int(time.time()),
-        "model": "iris",
-        "choices": [
-            {
-                "index": 0,
-                "delta": {"content": content},
-                "finish_reason": None,
-            }
-        ],
-    }
-    chunks.append(json.dumps(content_chunk))
-
-    done_chunk = {
-        "id": chunk_id,
-        "object": "chat.completion.chunk",
-        "created": int(time.time()),
-        "model": "iris",
-        "choices": [
-            {
-                "index": 0,
-                "delta": {},
-                "finish_reason": "stop",
-            }
-        ],
-    }
-    chunks.append(json.dumps(done_chunk))
-
-    return chunks
+    envelope = create_openai_chunk()
+    return [
+        *_encode_chunks(envelope, "content", content, first=True),
+        *_encode_chunks(envelope, "content", "", "stop"),
+    ]
 
 
 def _create_ancillary_stream_events(
     text: str, response_id: str, model: str = "iris"
 ) -> list[str]:
     """Create SSE events for any ancillary streaming response."""
-    events = []
-
-    events.append(f"event: response.created\ndata: {uuid.uuid4().hex}\n\n")
-    events.append(f"event: response.output_item.added\ndata: {uuid.uuid4().hex}\n\n")
-    events.append(f"event: response.content_part.added\ndata: {uuid.uuid4().hex}\n\n")
-
-    delta_event = {
-        "type": "response.output_text.delta",
-        "output_index": 0,
-        "content_index": 0,
-        "delta": text,
-    }
-    events.append(
-        f"event: response.output_text.delta\ndata: {json.dumps(delta_event)}\n\n"
+    from esdc.server.responses_events import (
+        create_response_completed_event,
+        create_response_created_event,
+        format_sse_event,
     )
+    from esdc.server.responses_wrapper import _ResponseOutput
 
-    done_event = {
-        "type": "response.output_text.done",
-        "output_index": 0,
-        "content_index": 0,
-        "text": text,
-    }
-    events.append(
-        f"event: response.output_text.done\ndata: {json.dumps(done_event)}\n\n"
+    output = _ResponseOutput(stream=True)
+    created = create_response_created_event(response_id, model, output.seq.next())
+    payloads = [created]
+    payloads.extend(output.consume({"type": "token", "content": text}, limited=False))
+    payloads.extend(output.close_text())
+    completed = create_response_completed_event(
+        output.seq.next(), response_id, model, output.items
     )
-
-    events.append(f"event: response.content_part.done\ndata: {uuid.uuid4().hex}\n\n")
-    events.append(f"event: response.output_item.done\ndata: {uuid.uuid4().hex}\n\n")
-
-    return events
+    completed["response"]["created_at"] = created["response"]["created_at"]
+    payloads.append(completed)
+    return [format_sse_event(event) for event in payloads]
 
 
 def _extract_text_from_input(input_messages: str | list) -> str:
@@ -293,23 +238,13 @@ def _extract_text_from_input(input_messages: str | list) -> str:
         if len(input_messages) != 1:
             return ""
 
-        item = input_messages[0]
-        content = (
-            item.get("content", "")
-            if isinstance(item, dict)
-            else getattr(item, "content", "")
-        )
+        content = get_field(input_messages[0], "content", "")
 
         if isinstance(content, list):
-            parts = []
-            for part in content:
-                if isinstance(part, dict):
-                    parts.append(part.get("text", ""))
-                elif isinstance(part, str):
-                    parts.append(part)
-                elif hasattr(part, "text"):
-                    parts.append(str(part.text))
-            return " ".join(parts)
+            return " ".join(
+                part if isinstance(part, str) else str(get_field(part, "text") or "")
+                for part in content
+            )
 
         return str(content) if content else ""
 

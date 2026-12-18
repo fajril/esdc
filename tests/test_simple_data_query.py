@@ -1,6 +1,7 @@
 """Unit tests for simple_data_query tool."""
 
 import json
+from itertools import islice
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -11,7 +12,8 @@ from esdc.chat.smart_query import simple_data_query
 def _make_conn(rows, desc):
     """Build a mocked DuckDB connection."""
     mock_cursor = MagicMock()
-    mock_cursor.fetchall.return_value = rows
+    remaining = iter(rows)
+    mock_cursor.fetchmany.side_effect = lambda size: list(islice(remaining, size))
     mock_cursor.description = desc
 
     mock_conn = MagicMock()
@@ -25,7 +27,7 @@ def _make_conn(rows, desc):
 class TestSimpleDataQuery:
     """Tests for the simple_data_query LangChain tool."""
 
-    @patch("esdc.chat.smart_query.Config.get_db_file")
+    @patch("esdc.chat.smart_query.Config.get_chat_db_path")
     @patch("esdc.chat.smart_query.get_duckdb_connection")
     def test_reserves_query(self, mock_get_conn, mock_get_db):
         mock_db = MagicMock()
@@ -49,7 +51,29 @@ class TestSimpleDataQuery:
         assert "1,000.00" in data["summary"]
         mock_get_conn.return_value.close.assert_called_once()
 
-    @patch("esdc.chat.smart_query.Config.get_db_file")
+    @patch("esdc.chat.smart_query.Config.get_chat_db_path")
+    @patch("esdc.chat.smart_query.get_duckdb_connection")
+    def test_large_trend_counts_all_groups(self, mock_get_conn, mock_get_db):
+        mock_get_db.return_value.exists.return_value = True
+        conn = _make_conn([(i,) for i in range(1234)], [("report_year",)])
+        mock_get_conn.return_value = conn
+        data = json.loads(
+            simple_data_query.invoke(
+                {
+                    "query_type": "reserves",
+                    "entity_level": "national",
+                    "report_year": [2020, 2021],
+                }
+            )
+        )
+        assert data["truncated"] is True
+        assert len(data["results"]) == data["returned"] == 50
+        assert data["total"] == 1234
+        assert "1184 more rows" in data["summary"]
+        conn.execute.return_value.fetchall.assert_not_called()
+        conn.close.assert_called_once()
+
+    @patch("esdc.chat.smart_query.Config.get_chat_db_path")
     @patch("esdc.chat.smart_query.get_duckdb_connection")
     def test_resources_query(self, mock_get_conn, mock_get_db):
         mock_db = MagicMock()
@@ -80,7 +104,7 @@ class TestSimpleDataQuery:
         assert data["query_type"] == "resources"
         assert "Potensi" in data["summary"]
 
-    @patch("esdc.chat.smart_query.Config.get_db_file")
+    @patch("esdc.chat.smart_query.Config.get_chat_db_path")
     def test_database_not_found(self, mock_get_db):
         mock_db = MagicMock()
         mock_db.exists.return_value = False
@@ -114,7 +138,7 @@ class TestSimpleDataQuery:
                 }
             )
 
-    @patch("esdc.chat.smart_query.Config.get_db_file")
+    @patch("esdc.chat.smart_query.Config.get_chat_db_path")
     @patch("esdc.chat.smart_query.get_duckdb_connection")
     def test_comparison_mode(self, mock_get_conn, mock_get_db):
         mock_db = MagicMock()

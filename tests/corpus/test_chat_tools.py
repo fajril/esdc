@@ -1,8 +1,8 @@
 """Tests for the iris chat tools `search_documents` and `read_document`.
 
 Monkeypatch choice: the tools construct ``CorpusStore()`` via
-``_get_corpus_embedder()``, which resolves ``db_path`` via
-``Config.get_db_file()`` and the embedder via
+``_chat_corpus()``, which resolves ``db_path`` via
+``Config.get_chat_db_path()`` and the embedder via
 ``esdc.corpus.embedder.InternalEmbedder`` (lazily imported inside
 ``_get_corpus_embedder``). We patch both module attributes so the real
 constructor path is exercised against a tmp DuckDB with a FakeEmbedder.
@@ -123,9 +123,12 @@ def populated(tool_env: Path) -> Path:
     return tool_env
 
 
-def test_search_documents_returns_inserted_doc(populated):
+def test_search_documents_returns_inserted_doc(populated, monkeypatch):
     from esdc.chat.tools import search_documents
+    from esdc.configs import Config
 
+    monkeypatch.setattr(Config, "get_chat_db_path", lambda: populated)
+    monkeypatch.setattr(Config, "get_db_file", lambda: populated.with_name("other.db"))
     result = json.loads(search_documents.invoke({"query": "persetujuan POD Duri"}))
     assert result["status"] == "success"
     assert result["count"] >= 1
@@ -297,6 +300,123 @@ def test_read_document_truncates_markdown(populated):
     assert len(doc["markdown"]) <= 50
 
 
+def test_document_pages_keep_json_valid_and_reconstruct_text(populated):
+    from esdc.chat.tools import read_document
+
+    markdown = '中\n"escaped"\\\t' * 1300
+    with duckdb.connect(str(populated)) as conn:
+        conn.execute("LOAD vss")
+        conn.execute(
+            "UPDATE documents SET markdown = ? WHERE doc_id = 'abc123'", [markdown]
+        )
+    text, offset = "", 0
+    for _ in range(12):
+        response = read_document.invoke({"doc_id": "abc123", "offset": offset})
+        assert len(response) <= 10_000
+        page = json.loads(response)["document"]
+        assert page["doc_id"] == "abc123"
+        assert page["file_name"] == "s.pdf"
+        assert page["total_chars"] == len(markdown)
+        assert page["offset"] == len(text)
+        text += page["markdown"]
+        offset = page["next_offset"]
+        if offset is None:
+            break
+        assert offset == len(text)
+        assert page["truncated"]
+    assert text == markdown
+
+
+def test_search_cache_rechecks_no_results_after_mirror_refresh(populated):
+    from esdc.chat.tools import aggregate_documents, search_documents
+
+    query = {"query": "rapat", "doc_type": "mom"}
+    assert json.loads(search_documents.invoke(query))["status"] == "no_results"
+    assert json.loads(aggregate_documents.invoke({"doc_type": "mom"}))["count"] == 0
+    store = CorpusStore(db_path=populated, embedder=FakeEmbedder(), read_only=False)
+    try:
+        store.ensure_tables()
+        store.insert_document(
+            {**DOC, "doc_id": "minutes", "doc_type": "mom", "file_hash": "ef" * 32},
+            [Chunk(0, None, "rapat")],
+        )
+        store.refresh_mirror()
+        store.rebuild_indexes()
+    finally:
+        store.close()
+    assert (
+        json.loads(search_documents.invoke(query))["results"][0]["doc_id"] == "minutes"
+    )
+    assert json.loads(aggregate_documents.invoke({"doc_type": "mom"}))["count"] == 1
+
+
+def test_corpus_key_tracks_model_instruction_and_rerank(tool_env, monkeypatch):
+    from esdc.chat.tools import _get_corpus_embedder, _tool_cache_key
+    from esdc.configs import Config
+
+    options = dict(Config.get_corpus_config())
+    monkeypatch.setattr(Config, "get_corpus_config", lambda: options)
+
+    def key():
+        return _tool_cache_key("search_documents", query="rapat", limit=5, year=2025)
+
+    keys = [key()]
+    for option in ("query_instruct", "rerank"):
+        options[option] = not options[option]
+        keys.append(key())
+    options["rerank_model"] = "another-model"
+    keys.append(key())
+    monkeypatch.setattr(_get_corpus_embedder(), "model", "other-space")
+    keys.append(key())
+    assert len(set(keys)) == len(keys)
+
+
+def test_search_documents_and_fanout_share_only_document_hits(populated, monkeypatch):
+    from unittest.mock import Mock
+
+    from esdc.chat.tools import search_documents, semantic_search
+
+    calls = 0
+    search = CorpusStore.search
+
+    def spy(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return search(*args, **kwargs)
+
+    resolver = Mock()
+    resolver.hybrid_search.return_value = {"status": "error", "message": "transient"}
+    monkeypatch.setattr("esdc.chat.tools._get_semantic_resolver", lambda: resolver)
+    monkeypatch.setattr(CorpusStore, "search", spy)
+    doc = json.loads(search_documents.invoke({"query": "rapat"}))
+    for _ in range(2):
+        response = json.loads(semantic_search.invoke({"query": "rapat"}))
+        assert response["documents"] == doc
+        assert response["remarks"]["status"] == "error"
+    assert calls == 1
+    assert resolver.hybrid_search.call_count == 2
+
+
+def test_keyword_fallback_empty_result_is_retried_as_semantic(tool_env, monkeypatch):
+    from unittest.mock import Mock
+
+    from esdc.chat.tools import semantic_search
+
+    resolver = Mock()
+    resolver.hybrid_search.side_effect = [
+        {"status": "not_available"},
+        {"status": "success", "results": [{"project_id": "P1"}]},
+    ]
+    monkeypatch.setattr("esdc.chat.tools._get_semantic_resolver", lambda: resolver)
+    monkeypatch.setattr(
+        "esdc.chat.tools._search_remarks_via_fts",
+        lambda *args, **kwargs: {"status": "no_results"},
+    )
+    args = {"query": "transient embedding failure"}
+    assert json.loads(semantic_search.invoke(args))["remarks"]["status"] == "no_results"
+    assert json.loads(semantic_search.invoke(args))["remarks"]["status"] == "success"
+
+
 def test_read_document_unknown_id_not_found(populated):
     from esdc.chat.tools import read_document
 
@@ -376,9 +496,7 @@ def test_search_documents_readiness_failure_is_not_available_with_hint(
     assert result["query"] == "persetujuan POD"
 
 
-def test_search_documents_unrelated_sql_error_is_error_envelope(
-    tool_env, monkeypatch
-):
+def test_search_documents_unrelated_sql_error_is_error_envelope(tool_env, monkeypatch):
     from esdc.chat.tools import search_documents
 
     monkeypatch.setattr("esdc.corpus.store.CorpusStore", _SqlFailStore)
@@ -481,8 +599,8 @@ def test_semantic_search_missing_db_reaches_fts_fallback(tool_env, monkeypatch):
 
     fallback_calls: list[tuple] = []
 
-    def _spy_fts(query, limit=10, table_name=None):
-        fallback_calls.append((query, limit, table_name))
+    def _spy_fts(query, limit=10, table_name=None, filters=None):
+        fallback_calls.append((query, limit, table_name, filters))
         return {
             "status": "fallback_to_fts",
             "message": "keyword fallback",
@@ -492,9 +610,13 @@ def test_semantic_search_missing_db_reaches_fts_fallback(tool_env, monkeypatch):
 
     monkeypatch.setattr(tools_mod, "_search_remarks_via_fts", _spy_fts)
 
-    result = json.loads(semantic_search.invoke({"query": "kendala teknis"}))
+    result = json.loads(
+        semantic_search.invoke({"query": "kendala teknis", "report_year": 2025})
+    )
 
-    assert fallback_calls == [("kendala teknis", 10, "project_resources")]
+    assert fallback_calls == [
+        ("kendala teknis", 10, "project_resources", {"report_year": 2025})
+    ]
     assert result["remarks"]["status"] == "fallback_to_fts"
     assert not tool_env.exists()
 
@@ -747,19 +869,16 @@ class TestSemanticSearchCorpusFanOut:
             "wk_name": "%Rokan%",
         }
 
-    def test_fanout_not_cached_when_documents_not_available(self, tool_env):
-        """documents=not_available must not be cached.
-
-        The tool cache is only invalidated on `esdc reload`, not on
-        `esdc corpus commit` — caching a not_available documents section
-        would freeze it even after a corpus is ingested later. So the
-        search must re-run on every call until the corpus exists.
-        """
+    def test_fanout_caches_remarks_while_retrying_documents(self, tool_env):
+        """Retry an unavailable source while reusing a definitive answer."""
         from unittest.mock import Mock, patch
 
         from esdc.chat.tools import semantic_search
 
-        with patch("esdc.search.semantic_resolver.SemanticResolver") as resolver_cls:
+        with (
+            patch("esdc.search.semantic_resolver.SemanticResolver") as resolver_cls,
+            patch("esdc.corpus.store.CorpusStore", wraps=_ReadinessFailStore) as stores,
+        ):
             mock_resolver = Mock()
             mock_resolver.hybrid_search.return_value = {
                 "status": "success",
@@ -774,8 +893,8 @@ class TestSemanticSearchCorpusFanOut:
 
         assert first["documents"]["status"] == "not_available"
         assert second["documents"]["status"] == "not_available"
-        # No cache hit: both calls reached the (mocked) remarks search.
-        assert mock_resolver.hybrid_search.call_count == 2
+        assert mock_resolver.hybrid_search.call_count == 1
+        assert stores.call_count == 2
 
     def test_fanout_cached_when_both_sections_definitive(self, populated, monkeypatch):
         """Both sections success/no_results -> second call is a cache hit."""

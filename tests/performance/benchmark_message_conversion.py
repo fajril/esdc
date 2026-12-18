@@ -3,6 +3,7 @@
 import json
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from esdc.server.agent_wrapper import convert_messages_to_langchain
 
@@ -120,7 +121,12 @@ class TestMessageConversionPerformance:
         ]
 
         result = benchmark(convert_messages_to_langchain, messages)
-        assert len(result) == 10
+        assert len(result) == 1
+        assert isinstance(result[0], AIMessage)
+        assert [(call["id"], call["args"]) for call in result[0].tool_calls] == [
+            (f"call_{i}", {"key": "value", "nested": {"data": [1, 2, 3]}, "id": i})
+            for i in range(10)
+        ]
 
 
 if __name__ == "__main__":

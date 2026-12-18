@@ -8,6 +8,7 @@ from langchain_openai import ChatOpenAI
 from openai import OpenAI
 
 from esdc.providers.base import Provider, ProviderConfig
+from esdc.providers.clients import openai_chat
 
 logger = logging.getLogger(__name__)
 
@@ -120,7 +121,8 @@ class DeepSeekProvider(Provider):
                 **thinking_body,
             }
 
-        llm = ChatOpenAI(
+        llm = openai_chat(
+            ChatOpenAI,
             model=model,
             api_key=api_key or "",  # type: ignore[arg-type]
             base_url=base_url or cls.BASE_URL,

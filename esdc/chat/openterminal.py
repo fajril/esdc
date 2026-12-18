@@ -8,6 +8,7 @@ Compatible with Open Terminal v2 (procman) API.
 import asyncio
 import logging
 import uuid
+from contextvars import ContextVar
 from typing import Annotated, Any
 from urllib.parse import quote
 
@@ -16,12 +17,25 @@ from langchain.tools import tool
 
 logger = logging.getLogger("esdc.chat.openterminal")
 
-_OT_CONFIG: dict[str, Any] | None = None
-_OW_CONFIG: dict[str, Any] | None = None
+# Tool coroutines use the *owning graph's* config, including during polling
+# and uploads. Keep credentials out of model-facing schemas and graph state.
+_Settings = tuple[dict[str, Any], dict[str, Any] | None]
+_settings: ContextVar[_Settings | None] = ContextVar("ot_settings", default=None)
 
 _DEFAULT_PACKAGES = (
     "matplotlib, seaborn, pandas, numpy, scipy, statsmodels, scikit-learn, plotly"
 )
+
+
+def _configured_tool(template: Any, settings: _Settings, description: str) -> Any:
+    async def invoke(*args: Any, **kwargs: Any) -> str:
+        token = _settings.set(settings)
+        try:
+            return await template.coroutine(*args, **kwargs)
+        finally:
+            _settings.reset(token)
+
+    return template.model_copy(update={"description": description, "coroutine": invoke})
 
 
 def get_openterminal_tools() -> list[Any] | None:
@@ -32,17 +46,16 @@ def get_openterminal_tools() -> list[Any] | None:
     """
     from esdc.configs import Config
 
-    global _OT_CONFIG, _OW_CONFIG
-    _OT_CONFIG = Config.get_openterminal_config()
-    if not _OT_CONFIG:
+    config = Config.get_openterminal_config()
+    if not config:
         logger.info("[OPENTERM] Not configured, tools not registered")
         return None
 
-    _OW_CONFIG = Config.get_openwebui_config()
+    ow_config = Config.get_openwebui_config()
+    settings = (dict(config), dict(ow_config) if ow_config else None)
+    packages = config.get("packages", _DEFAULT_PACKAGES)
 
-    packages = _OT_CONFIG.get("packages", _DEFAULT_PACKAGES)
-
-    run_command.description = (
+    description = (
         "Execute a shell command in a sandboxed Linux environment.\n\n"
         "Use this tool for data visualization, file operations, "
         "and running Python scripts.\n"
@@ -65,21 +78,26 @@ def get_openterminal_tools() -> list[Any] | None:
 
     logger.info(
         "[OPENTERM] Configured | url=%s packages=%s openwebui=%s",
-        _OT_CONFIG["url"],
+        config["url"],
         packages[:50],
-        "yes" if _OW_CONFIG else "no",
+        "yes" if ow_config else "no",
     )
-
-    tools = [run_command, run_python]
-    return tools
+    return [
+        _configured_tool(run_command, settings, description),
+        _configured_tool(run_python, settings, run_python.description),
+    ]
 
 
 def _get_config() -> dict[str, Any]:
-    """Get cached OpenTerminal config (set during get_openterminal_tools)."""
-    if _OT_CONFIG is None:
+    """Use the graph snapshot, or current config for a direct tool invocation."""
+    from esdc.configs import Config
+
+    settings = _settings.get()
+    config = settings[0] if settings else Config.get_openterminal_config()
+    if not config:
         msg = "OpenTerminal not configured. Add 'openterminal' section to config.yaml."
         raise ValueError(msg)
-    return _OT_CONFIG
+    return config
 
 
 def _get_headers() -> dict[str, str]:
@@ -214,8 +232,6 @@ async def run_command(
     # If command finishes within wait period, output is included inline
     params = {"wait": timeout}
 
-    logger.info("[OPENTERM] run_command | cmd=%s", command[:100])
-
     try:
         async with httpx.AsyncClient(timeout=timeout + 30) as client:
             response = await client.post(
@@ -227,26 +243,16 @@ async def run_command(
             response.raise_for_status()
             result = response.json()
 
-        status = result.get("status", "unknown")
+            if result.get("status") == "running" and result.get("id"):
+                result = await _poll_until_done(client, config, result["id"], timeout)
+
         exit_code = result.get("exit_code", -1)
-
-        # If still running after wait, poll for completion
-        if status == "running" and result.get("id"):
-            process_id = result["id"]
-            logger.debug(
-                "[OPENTERM] Command still running, polling | process_id=%s", process_id
-            )
-            result = await _poll_until_done(client, config, process_id, timeout)
-            status = result.get("status", "unknown")
-            exit_code = result.get("exit_code", -1)
-
         output = _extract_output(result)
 
         if exit_code != 0:
             logger.warning(
-                "[OPENTERM] run_command FAILED | exit_code=%d cmd=%s",
+                "[OPENTERM] run_command FAILED | exit_code=%d",
                 exit_code,
-                command[:80],
             )
             return f"Command exited with code {exit_code}.\nOutput:\n{output}"
 
@@ -257,7 +263,7 @@ async def run_command(
         return output
 
     except httpx.TimeoutException:
-        logger.error("[OPENTERM] run_command TIMEOUT | cmd=%s", command[:80])
+        logger.error("[OPENTERM] run_command TIMEOUT")
         return (
             f"Error: Command timed out after {timeout}s. Try simplifying the command."
         )
@@ -313,8 +319,6 @@ async def run_python(
         code="import matplotlib.pyplot as plt; plt.plot([1,2,3]); "
              "plt.savefig(output_image_path); print('Done')"
     """
-    from urllib.parse import quote
-
     config = _get_config()
 
     # Generate UUID for this execution
@@ -448,11 +452,15 @@ async def run_python(
 
 
 def _get_ow_config() -> dict[str, Any]:
-    """Get cached OpenWebUI config (set during get_openterminal_tools)."""
-    if _OW_CONFIG is None:
+    """Resolve OpenWebUI from the same snapshot as the executing terminal."""
+    from esdc.configs import Config
+
+    settings = _settings.get()
+    config = settings[1] if settings else Config.get_openwebui_config()
+    if not config:
         msg = "OpenWebUI not configured. Add 'openwebui' section to config.yaml."
         raise ValueError(msg)
-    return _OW_CONFIG
+    return config
 
 
 def _build_file_url(filepath: str, description: str = "") -> str:
@@ -490,7 +498,10 @@ async def _upload_image_to_openwebui(
     fall back to the terminal proxy URL.
     """
     ot_config = _get_config()
-    ow_config = _get_ow_config()
+    try:
+        ow_config = _get_ow_config()
+    except ValueError:
+        return None
     api_key = ow_config.get("api_key")
     if not api_key:
         logger.debug("[OPENTERM] No OpenWebUI API key, skipping file upload")

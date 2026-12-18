@@ -1,5 +1,8 @@
 """Tests for the database manager."""
 
+import os
+
+import diskcache
 import duckdb
 import pandas as pd
 import pytest
@@ -9,9 +12,13 @@ from esdc.dbmanager import (
     _load_sql_script,
     check_indexes,
     check_table_stats,
+    get_duckdb_connection,
+    get_last_cache_invalidation,
     get_last_updated,
     invalidate_sql_cache,
     load_data_to_db,
+    load_duckdb_extension,
+    reindex_fts,
     run_query,
     verify_indexes,
 )
@@ -115,6 +122,8 @@ class TestLoadDataToDb:
         db_file = tmp_path / "test.db"
         mocker.patch("esdc.dbmanager.Config.get_db_file", return_value=db_file)
         mocker.patch("esdc.dbmanager.Config.get_db_dir", return_value=tmp_path)
+        mocker.patch("esdc.dbmanager.Config.get_cache_dir", return_value=tmp_path)
+        bump = mocker.patch("esdc.dbmanager.bump_data_revision")
         mocker.patch(
             "esdc.dbmanager._load_sql_script",
             return_value="CREATE TABLE test (id TEXT);",
@@ -123,26 +132,116 @@ class TestLoadDataToDb:
 
         with pytest.raises(duckdb.Error):
             load_data_to_db([], [], "project_resources")
+        # The CREATE TABLE was autocommitted before the insert failed.
+        bump.assert_called_once_with(db_file)
+
+    def test_reload_advances_data_revision(self, tmp_path, mocker):
+        db_file = tmp_path / "test.db"
+        mocker.patch("esdc.dbmanager.Config.get_db_file", return_value=db_file)
+        mocker.patch("esdc.dbmanager.Config.get_db_dir", return_value=tmp_path)
+        mocker.patch("esdc.dbmanager.Config.get_cache_dir", return_value=tmp_path)
+        mocker.patch("esdc.dbmanager._create_fts_indexes")
+        mocker.patch(
+            "esdc.dbmanager._load_sql_script",
+            return_value="CREATE TABLE IF NOT EXISTS project_resources (id TEXT);",
+        )
+        bump = mocker.patch("esdc.dbmanager.bump_data_revision")
+        load_data_to_db([["one"]], ["id"], "project_resources")
+        bump.assert_called_once_with(db_file)
+        with duckdb.connect(str(db_file)) as writer:
+            result = writer.execute("SELECT * FROM project_resources").fetchone()
+            assert result == ("one",)
+
+    def test_reindex_advances_data_revision(self, tmp_path, mocker):
+        db_file = tmp_path / "test.db"
+        duckdb.connect(str(db_file)).close()
+        mocker.patch("esdc.dbmanager.Config.get_db_file", return_value=db_file)
+        mocker.patch("esdc.dbmanager._create_fts_indexes", return_value={})
+        bump = mocker.patch("esdc.dbmanager.bump_data_revision")
+        reindex_fts()
+        bump.assert_called_once_with(db_file)
 
 
 class TestInvalidateSqlCache:
     """Tests for invalidate_sql_cache()."""
 
-    def test_invalidate_cache_removes_dir(self, tmp_path, mocker):
-        """Test that invalidate_sql_cache removes the cache directory."""
+    def test_invalidate_cache_preserves_open_handles(self, tmp_path, mocker):
+        """Other processes can keep reading and writing through existing handles."""
         cache_dir = tmp_path / "sql_results"
-        cache_dir.mkdir()
-        (cache_dir / "test.cache").write_text("test")
-
         mocker.patch("esdc.dbmanager.Config.get_cache_dir", return_value=tmp_path)
-        invalidate_sql_cache()
-
-        assert not cache_dir.exists()
+        bump = mocker.patch("esdc.dbmanager.bump_data_revision")
+        with diskcache.Cache(str(cache_dir)) as live:
+            live.set("query", "old")
+            invalidate_sql_cache()
+            bump.assert_called_once()
+            assert get_last_cache_invalidation() is not None
+            assert cache_dir.is_dir()
+            assert live.get("query") is None
+            live.set("query", "new")
+            with diskcache.Cache(str(cache_dir)) as other:
+                assert other.get("query") == "new"
 
     def test_invalidate_cache_no_dir(self, tmp_path, mocker):
         """Test invalidate_sql_cache handles missing cache dir gracefully."""
         mocker.patch("esdc.dbmanager.Config.get_cache_dir", return_value=tmp_path)
+        bump = mocker.patch("esdc.dbmanager.bump_data_revision")
         invalidate_sql_cache()
+        bump.assert_called_once()
+        assert get_last_cache_invalidation() is not None
+        assert not (tmp_path / "sql_results").exists()
+
+    def test_failed_clear_still_advances_revision(self, tmp_path, mocker):
+        (tmp_path / "sql_results").mkdir()
+        mocker.patch("esdc.dbmanager.Config.get_cache_dir", return_value=tmp_path)
+        bump = mocker.patch("esdc.dbmanager.bump_data_revision")
+        mocker.patch("diskcache.Cache", side_effect=PermissionError("read-only"))
+        invalidate_sql_cache()
+        bump.assert_called_once()
+        assert get_last_cache_invalidation() is not None
+
+
+class TestDuckDBExtensions:
+    @pytest.mark.parametrize("name", ["vss", "spatial", "fts"])
+    def test_loads_without_install_when_already_provisioned(self, name, mocker):
+        conn = mocker.Mock()
+        load_duckdb_extension(conn, name)
+        conn.execute.assert_called_once_with(f"LOAD {name}")
+
+    @pytest.mark.parametrize("name", ["vss", "spatial", "fts"])
+    def test_provisions_only_missing_extensions(self, name, mocker):
+        conn = mocker.Mock()
+        conn.execute.side_effect = [
+            duckdb.IOException(f'Extension "{name}.duckdb_extension" not found.'),
+            None,
+            None,
+        ]
+        load_duckdb_extension(conn, name)
+        assert [call.args[0] for call in conn.execute.call_args_list] == [
+            f"LOAD {name}",
+            f"INSTALL {name}",
+            f"LOAD {name}",
+        ]
+
+    def test_failure_closes_connection_without_install_on_bad_signature(self, mocker):
+        conn = mocker.Mock()
+        conn.execute.side_effect = duckdb.IOException("Invalid extension signature")
+        connect = mocker.patch("duckdb.connect", return_value=conn)
+        with pytest.raises(duckdb.IOException, match="signature"):
+            get_duckdb_connection("test.db")
+        connect.assert_called_once_with("test.db", read_only=True)
+        conn.execute.assert_called_once_with("LOAD vss")
+        conn.close.assert_called_once_with()
+
+    def test_failed_provisioning_also_closes_connection(self, mocker):
+        conn = mocker.Mock()
+        conn.execute.side_effect = [
+            duckdb.IOException("Extension not found"),
+            duckdb.IOException("Download failed"),
+        ]
+        mocker.patch("duckdb.connect", return_value=conn)
+        with pytest.raises(duckdb.IOException, match="Download failed"):
+            get_duckdb_connection("test.db")
+        conn.close.assert_called_once_with()
 
 
 class TestCheckIndexes:
@@ -385,9 +484,63 @@ class TestGetDuckdbConnectionReadOnlyDefault:
     conflict), so the safe default is read-only.
     """
 
-    def test_default_connection_rejects_writes(self, tmp_path):
-        from esdc.dbmanager import get_duckdb_connection
+    def test_failed_reader_open_does_not_pin_missing_file(self, tmp_path):
+        db = tmp_path / "missing.db"
+        with pytest.raises(duckdb.IOException):
+            get_duckdb_connection(db)
+        assert not db.exists()
+        duckdb.connect(str(db)).close()
+        with get_duckdb_connection(db) as reader:
+            assert reader.execute("SELECT 1").fetchone() == (1,)
 
+    @pytest.mark.skipif(os.name == "nt", reason="Windows locks open database files")
+    def test_replacement_during_connect_discards_old_reader(self, tmp_path, mocker):
+        db = tmp_path / "live.db"
+        replacement = tmp_path / "replacement.db"
+        for path, value in [(db, "old"), (replacement, "new")]:
+            with duckdb.connect(str(path)) as writer:
+                writer.execute("CREATE TABLE items AS SELECT ? AS val", [value])
+
+        connect = duckdb.connect
+        opened = []
+
+        def replace_after_connect(*args, **kwargs):
+            raw = connect(*args, **kwargs)
+            opened.append(raw)
+            if len(opened) == 1:
+                os.replace(replacement, db)
+            return raw
+
+        mocker.patch("duckdb.connect", side_effect=replace_after_connect)
+        with pytest.raises(duckdb.IOException, match="replaced"):
+            get_duckdb_connection(db)
+        with pytest.raises(duckdb.ConnectionException):
+            opened[0].execute("SELECT 1")
+        with get_duckdb_connection(db) as reader:
+            assert reader.execute("SELECT val FROM items").fetchone() == ("new",)
+
+    def test_persistent_hnsw_reader_closes_before_writer_reopens(self, tmp_path):
+        """LOAD vss is required even when a reader never queries the HNSW index."""
+        db = tmp_path / "persistent.duckdb"
+        with get_duckdb_connection(db, read_only=False) as writer:
+            writer.execute("SET hnsw_enable_experimental_persistence = true")
+            writer.execute("CREATE TABLE items AS SELECT [1, 0]::FLOAT[2] AS vec")
+            writer.execute("CREATE INDEX hnsw_items ON items USING HNSW (vec)")
+            writer.execute("CHECKPOINT")
+
+        with get_duckdb_connection(db) as reader:
+            assert reader.execute(
+                "SELECT loaded FROM duckdb_extensions() WHERE extension_name = 'vss'"
+            ).fetchone() == (True,)
+            assert reader.execute("SELECT count(*) FROM items").fetchone() == (1,)
+
+        with get_duckdb_connection(db, read_only=False) as writer:
+            writer.execute("SET hnsw_enable_experimental_persistence = true")
+            writer.execute("INSERT INTO items VALUES ([0, 1])")
+            writer.execute("CHECKPOINT")
+            assert writer.execute("SELECT count(*) FROM items").fetchone() == (2,)
+
+    def test_default_connection_rejects_writes(self, tmp_path):
         db_file = tmp_path / "ro.db"
         seed = duckdb.connect(str(db_file))
         seed.execute("CREATE TABLE t (x INTEGER)")
@@ -402,8 +555,6 @@ class TestGetDuckdbConnectionReadOnlyDefault:
             conn.close()
 
     def test_explicit_read_write_allows_writes(self, tmp_path):
-        from esdc.dbmanager import get_duckdb_connection
-
         db_file = tmp_path / "rw.db"
         conn = get_duckdb_connection(db_file, read_only=False)
         try:
@@ -415,8 +566,6 @@ class TestGetDuckdbConnectionReadOnlyDefault:
 
     def test_read_only_coexists_with_second_reader(self, tmp_path):
         """Two read-only connections may hold the same file simultaneously."""
-        from esdc.dbmanager import get_duckdb_connection
-
         db_file = tmp_path / "multi.db"
         seed = duckdb.connect(str(db_file))
         seed.execute("CREATE TABLE t (x INTEGER)")

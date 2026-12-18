@@ -1,18 +1,11 @@
-"""Caching utilities for performance optimization.
-
-This module provides configurable caching strategies optimized for
-ESDC's message conversion hot paths.
-"""
+"""Tool argument parsing and opt-in caching for trusted reusable inputs."""
 
 import copy
 import hashlib
 import json
 from typing import Any
 
-# JSON parsing cache
-# Key: args_str
-# Value: parsed dict
-_json_cache: dict[str, dict[str, Any]] = {}
+_json_cache: dict[bytes, dict[str, Any]] = {}
 
 # Cache statistics for JSON parsing cache
 _json_cache_hits: int = 0
@@ -64,6 +57,17 @@ def _hash_json_args(args_str: str) -> str:
         return hashlib.sha256(args_str.encode()).hexdigest()[:8]
 
 
+def parse_tool_arguments(args_str: str | None) -> dict[str, Any]:
+    """Parse once into request-local data without retaining client arguments."""
+    if not args_str:
+        return {}
+    try:
+        parsed = json.loads(args_str)
+    except (ValueError, TypeError, RecursionError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def get_parsed_json(args_str: str) -> dict[str, Any]:
     """Get parsed JSON with caching.
 
@@ -80,7 +84,7 @@ def get_parsed_json(args_str: str) -> dict[str, Any]:
     if not args_str:
         return {}
 
-    cache_key = args_str
+    cache_key = hashlib.sha256(args_str.encode()).digest()
 
     if cache_key in _json_cache:
         _json_cache_hits += 1
@@ -88,10 +92,7 @@ def get_parsed_json(args_str: str) -> dict[str, Any]:
 
     _json_cache_misses += 1
 
-    try:
-        parsed = json.loads(args_str)
-    except json.JSONDecodeError:
-        parsed = {}
+    parsed = parse_tool_arguments(args_str)
 
     if len(_json_cache) >= MAX_JSON_CACHE_SIZE:
         _json_cache.pop(next(iter(_json_cache)))

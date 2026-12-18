@@ -21,6 +21,7 @@ from typing import Any
 import real_ladybug as lb
 import yaml
 
+from esdc.chat.domain_knowledge.graph_search import GraphSearch, SearchIndex
 from esdc.configs import Config
 from esdc.dbmanager import get_duckdb_connection
 from esdc.pod_registry.store import get_esdc_sqlite_path
@@ -239,6 +240,12 @@ _FTS_INDEXES = [
     for label, node in _SCHEMA.nodes.items()
     if node.fts_index is not None
 ]
+_SEARCH_INDEXES = {
+    label: SearchIndex(
+        name, tuple(props), key=_NODE_KEY_COL[label], extra=(_NODE_NAME_COL[label],)
+    )
+    for label, name, props in _FTS_INDEXES
+}
 
 # Entity-resolution ranking policy for find(): LadybugDB computes BM25 stats
 # (idf, avg field length) independently per FTS index, so raw scores from
@@ -425,6 +432,7 @@ class InstanceGraphManager:
         self._available = False
         self._db: lb.Database | None = None
         self._conn: lb.Connection | None = None
+        self._search: GraphSearch | None = None
         self._ctor_done = True
 
     @classmethod
@@ -435,6 +443,7 @@ class InstanceGraphManager:
             cls._instance = None
 
     def close(self) -> None:
+        self._search = None
         if self._conn is not None:
             with contextlib.suppress(Exception):
                 self._conn.close()
@@ -477,11 +486,10 @@ class InstanceGraphManager:
 
             self._db = lb.Database(":memory:")
             self._conn = lb.Connection(self._db)
-            self._load_extensions()
             self._create_schema()
             self._load_nodes(conn, project_names)
             self._load_edges(conn)
-            self._create_fts_indexes()
+            self._search = GraphSearch(self._conn, _SEARCH_INDEXES)
             self._available = True
             logger.info("[InstanceGraph] graph_built | edges=%d", edge_count)
         except Exception as e:
@@ -530,11 +538,6 @@ class InstanceGraphManager:
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
-
-    def _load_extensions(self) -> None:
-        assert self._conn is not None
-        self._conn.execute("INSTALL FTS")
-        self._conn.execute("LOAD EXTENSION FTS")
 
     def _create_schema(self) -> None:
         assert self._conn is not None
@@ -681,32 +684,16 @@ class InstanceGraphManager:
             cypher += f"CREATE (a)-[:{rel} {{{props}}}]->(b)"
             self._conn.execute(cypher)
 
-    def _create_fts_indexes(self) -> None:
-        assert self._conn is not None
-        for table, idx_name, props in _FTS_INDEXES:
-            try:
-                props_literal = "[" + ", ".join(f"'{p}'" for p in props) + "]"
-                self._conn.execute(
-                    f"CALL CREATE_FTS_INDEX('{table}', '{idx_name}', "
-                    f"{props_literal}, stemmer := 'indonesian')"
-                )
-                logger.debug("[InstanceGraph] fts_created | %s.%s", table, idx_name)
-            except Exception as e:
-                logger.warning(
-                    "[InstanceGraph] fts_error | table=%s idx=%s err=%s",
-                    table,
-                    idx_name,
-                    e,
-                )
-
-    def _execute_cypher(self, cypher: str) -> list[list[Any]]:
+    def _execute_cypher(
+        self, cypher: str, parameters: dict[str, Any] | None = None
+    ) -> list[list[Any]]:
         """Execute a Cypher query and return result rows.
 
         Wraps LadybugDB's result iteration API which differs from
         the type stubs (uses has_next/get_next at runtime).
         """
         assert self._conn is not None
-        result = self._conn.execute(cypher)
+        result = self._conn.execute(cypher, parameters)
         rows: list[list[Any]] = []
         while result.has_next():  # type: ignore[union-attr]
             rows.append(result.get_next())  # type: ignore[union-attr]
@@ -724,42 +711,32 @@ class InstanceGraphManager:
         top_k: int = 5,
         entity_type: str | None = None,
     ) -> list[dict[str, Any]]:
-        self._ensure_built()
-        if not self._available:
+        if type(top_k) is not int or top_k <= 0:
             return []
-        escaped = _cypher_escape(text)
+        self._ensure_built()
+        if not self._available or self._search is None:
+            return []
         all_results: list[dict[str, Any]] = []
-        indexes = _FTS_INDEXES
-        if entity_type is not None:
-            # Restrict to the requested type's index BEFORE the top_k
-            # truncation below, so a valid match of that type is never
-            # lost to higher-priority cross-type hits filling up top_k
-            # first (see explore_entity's entity_type filter).
-            target_label = _TYPE_TO_LABEL.get(entity_type)
-            indexes = [idx for idx in _FTS_INDEXES if idx[0] == target_label]
-        for table, idx_name, _props in indexes:
-            key_col = _NODE_KEY_COL[table]
-            name_col = _NODE_NAME_COL[table]
-            cypher = (
-                f"CALL QUERY_FTS_INDEX('{table}', '{idx_name}', '{escaped}', "
-                f"top := {top_k}) RETURN node.{key_col}, node.{name_col}, score"
-            )
+        for table in _SEARCH_INDEXES:
+            # Filter before top_k so higher-priority types cannot hide a match.
+            if entity_type is not None and entity_type != _LABEL_TO_TYPE[table]:
+                continue
             try:
-                rows = self._execute_cypher(cypher)
+                rows = self._search.find(table, text, top_k)
             except Exception as e:
                 logger.warning(
-                    "[InstanceGraph] find_error | table=%s error=%s", table, e
+                    "[InstanceGraph] find_error | table=%s error=%s",
+                    table,
+                    type(e).__name__,
                 )
-                continue
-            if not rows:
                 continue
             for row in rows:
                 all_results.append(
                     {
                         "entity_type": _LABEL_TO_TYPE[table],
-                        "entity_id": row[0],
-                        "name": row[1],
-                        "score": row[2],
+                        "entity_id": row[_NODE_KEY_COL[table]],
+                        "name": row[_NODE_NAME_COL[table]],
+                        "score": row["score"],
                     }
                 )
         # See _TYPE_PRIORITY docstring: type priority is the primary sort
@@ -767,7 +744,11 @@ class InstanceGraphManager:
         # score only breaks ties within the same type, where it is
         # actually comparable.
         all_results.sort(
-            key=lambda r: (_TYPE_PRIORITY.get(r["entity_type"], 99), -r["score"])
+            key=lambda r: (
+                _TYPE_PRIORITY.get(r["entity_type"], 99),
+                -r["score"],
+                r["entity_id"],
+            )
         )
         return all_results[:top_k]
 
@@ -782,7 +763,6 @@ class InstanceGraphManager:
         if label is None:
             return result
         key_col = _NODE_KEY_COL[label]
-        esc_id = _cypher_escape(entity_id)
 
         for rel, (
             src_label,
@@ -807,7 +787,7 @@ class InstanceGraphManager:
                     if has_props:
                         cols += ["r.confidence", "r.method"]
                     cypher = (
-                        f"MATCH (a:{label} {{{key_col}: '{esc_id}'}})"
+                        f"MATCH (a:{label} {{{key_col}: $entity_id}})"
                         f"-[r:{rel}]->(b:{other_label}) "
                         f"RETURN {', '.join(cols)}"
                     )
@@ -817,15 +797,17 @@ class InstanceGraphManager:
                         cols += ["r.confidence", "r.method"]
                     cypher = (
                         f"MATCH (a:{other_label})-[r:{rel}]->"
-                        f"(b:{label} {{{key_col}: '{esc_id}'}}) "
+                        f"(b:{label} {{{key_col}: $entity_id}}) "
                         f"RETURN {', '.join(cols)}"
                     )
 
                 try:
-                    rows = self._execute_cypher(cypher)
+                    rows = self._execute_cypher(cypher, {"entity_id": entity_id})
                 except Exception as e:
                     logger.warning(
-                        "[InstanceGraph] neighbors_error | rel=%s error=%s", rel, e
+                        "[InstanceGraph] neighbors_error | rel=%s error=%s",
+                        rel,
+                        type(e).__name__,
                     )
                     continue
                 for row in rows:
@@ -855,9 +837,7 @@ class InstanceGraphManager:
             while raw.has_next():  # type: ignore[union-attr]
                 rows.append(raw.get_next())  # type: ignore[union-attr]
         except Exception as e:
-            logger.warning(
-                "[InstanceGraph] query_error | cypher=%s error=%s", cypher[:80], e
-            )
+            logger.warning("[InstanceGraph] query_error | error=%s", type(e).__name__)
             return []
         return [dict(zip(columns, row, strict=True)) for row in rows]
 

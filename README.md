@@ -382,6 +382,9 @@ Run OpenAI-compatible API server.
 esdc serve --host 0.0.0.0 --port 3334
 ```
 
+See [server limits and operations](docs/serve.md) for concurrency, deadlines,
+model warmup and logging. `--log-level` controls both Uvicorn and the app.
+
 ## Document Corpus
 
 `esdc corpus` ingests official PDFs (POD approvals, MoM minutes, BA documents, etc.) into a searchable local corpus that IRIS can query in chat via the `search_documents` and `read_document` tools.

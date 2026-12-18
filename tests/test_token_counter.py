@@ -2,8 +2,11 @@
 
 from types import SimpleNamespace
 
+import tiktoken
+import tiktoken.registry
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from esdc.chat import token_counter
 from esdc.chat.token_counter import (
     estimate_messages_tokens,
     estimate_text_tokens,
@@ -11,12 +14,48 @@ from esdc.chat.token_counter import (
 )
 
 
-def test_openai_text_uses_tiktoken_when_available():
+def test_openai_text_uses_tiktoken_when_available(monkeypatch):
+    # A real byte-level tokenizer, also available on offline CI workers.
+    encoding = tiktoken.Encoding(
+        "fixture",
+        pat_str=r".+",
+        mergeable_ranks={bytes([i]): i for i in range(256)},
+        special_tokens={},
+    )
+    monkeypatch.setitem(tiktoken.registry.ENCODINGS, "o200k_base", encoding)
+    token_counter._get_tiktoken_encoding.cache_clear()
     text = "2 + 2 = 4. " * 50
 
-    count = estimate_text_tokens(text, provider_type="openai", model="gpt-4o")
+    try:
+        count = estimate_text_tokens(text, provider_type="openai", model="gpt-4o")
+    finally:
+        token_counter._get_tiktoken_encoding.cache_clear()
 
+    assert count == len(encoding.encode_ordinary(text))
     assert count > len(text) // 4
+
+
+def test_preflight_never_downloads_missing_or_corrupt_vocabularies(
+    tmp_path, monkeypatch
+):
+    import hashlib
+
+    def unexpected_download(*args, **kwargs):
+        raise AssertionError("preflight must work offline")
+
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(tiktoken.registry, "ENCODINGS", {})
+    monkeypatch.setattr("requests.get", unexpected_download)
+    url = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"
+    path = tmp_path / hashlib.sha1(url.encode(), usedforsecurity=False).hexdigest()
+    path.write_bytes(b"corrupt")
+    token_counter._get_tiktoken_encoding.cache_clear()
+    try:
+        for model in ("gpt-4o", "gpt-4", "future-gpt-model"):
+            assert estimate_text_tokens("x" * 80, "openai", model) == 20
+        assert path.read_bytes() == b"corrupt"
+    finally:
+        token_counter._get_tiktoken_encoding.cache_clear()
 
 
 def test_openai_unknown_model_falls_back_to_base_encoding():

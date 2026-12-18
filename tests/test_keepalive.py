@@ -33,6 +33,11 @@ class FakeRequest:
 class TestWithKeepalive:
     """Test suite for with_keepalive()."""
 
+    @pytest.fixture
+    def short_pings(self, monkeypatch):
+        """Release test producers in response to actual pings, even on busy CI."""
+        monkeypatch.setattr("esdc.server.routes.SSE_KEEPALIVE_INTERVAL", 0.01)
+
     @pytest.mark.asyncio
     async def test_forwards_all_chunks(self):
         """All chunks from the inner generator are forwarded."""
@@ -50,23 +55,25 @@ class TestWithKeepalive:
         assert len(data_chunks) == 5
 
     @pytest.mark.asyncio
-    async def test_sends_keepalive_during_gaps(self):
+    async def test_sends_keepalive_during_gaps(self, short_pings):
         """Keepalive pings sent during long gaps without destroying generator.
 
         This is the critical regression test: the old asyncio.wait_for()
         implementation permanently closed async generators on timeout.
         """
-        delay = SSE_KEEPALIVE_INTERVAL + 1
+        ping = asyncio.Event()
 
         async def slow_inner():
             yield "data: first\n\n"
-            await asyncio.sleep(delay)
+            await asyncio.wait_for(ping.wait(), 3)
             yield "data: second\n\n"
 
         request = FakeRequest()
         results = []
         async for chunk in with_keepalive(slow_inner(), request, "test-2"):  # type: ignore[arg-type]
             results.append(chunk)
+            if chunk.startswith(":"):
+                ping.set()
 
         data_chunks = [r for r in results if r.startswith("data:")]
         keepalive_chunks = [r for r in results if r.startswith(":")]
@@ -79,25 +86,28 @@ class TestWithKeepalive:
         )
 
     @pytest.mark.asyncio
-    async def test_generator_survives_multiple_timeouts(self):
+    async def test_generator_survives_multiple_timeouts(self, short_pings):
         """Generator survives multiple keepalive timeouts.
 
         Verifies the fix for the bug where asyncio.wait_for() on
         __anext__() permanently closed async generators after the first
         timeout.
         """
+        pings: asyncio.Queue[None] = asyncio.Queue()
 
         async def multi_gap_inner():
             yield "data: a\n\n"
-            await asyncio.sleep(SSE_KEEPALIVE_INTERVAL + 2)
+            await asyncio.wait_for(pings.get(), 3)
             yield "data: b\n\n"
-            await asyncio.sleep(SSE_KEEPALIVE_INTERVAL + 2)
+            await asyncio.wait_for(pings.get(), 3)
             yield "data: c\n\n"
 
         request = FakeRequest()
         results = []
         async for chunk in with_keepalive(multi_gap_inner(), request, "test-3"):  # type: ignore[arg-type]
             results.append(chunk)
+            if chunk.startswith(":"):
+                pings.put_nowait(None)
 
         data_chunks = [r for r in results if r.startswith("data:")]
         assert len(data_chunks) == 3, (
@@ -105,13 +115,12 @@ class TestWithKeepalive:
         )
 
     @pytest.mark.asyncio
-    async def test_stops_on_client_disconnect_during_keepalive(self):
+    async def test_stops_on_client_disconnect_during_keepalive(self, short_pings):
         """Stream stops when client disconnects during a keep-alive wait."""
-        delay = SSE_KEEPALIVE_INTERVAL + 2  # longer than keepalive interval
 
         async def slow_inner():
             yield "data: first\n\n"
-            await asyncio.sleep(delay)
+            await asyncio.wait_for(asyncio.Event().wait(), 3)
             yield "data: second\n\n"  # should not be reached
 
         # Client stays connected for 2 is_disconnected checks, then disconnects
@@ -126,7 +135,7 @@ class TestWithKeepalive:
         )
 
     @pytest.mark.asyncio
-    async def test_stops_on_client_disconnect_after_chunk(self):
+    async def test_stops_on_client_disconnect_after_chunk(self, short_pings):
         """Stream stops when client disconnects after receiving chunks."""
         # Client disconnects after 3 is_disconnected checks
         # (enough to yield first 2 chunks then stop)
@@ -135,7 +144,7 @@ class TestWithKeepalive:
         async def inner():
             yield "data: first\n\n"
             yield "data: second\n\n"
-            await asyncio.sleep(SSE_KEEPALIVE_INTERVAL + 2)
+            await asyncio.wait_for(asyncio.Event().wait(), 3)
             yield "data: never_reached\n\n"
 
         results = []

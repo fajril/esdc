@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import typer
 
-from esdc.config_wizard import run_wizard
 from esdc.configs import Config
 
 configs_app = typer.Typer(invoke_without_command=False, no_args_is_help=False)
@@ -94,5 +93,7 @@ def configs(
         for key in sorted(flat.keys()):
             print(f"  {key} = {flat[key]}")
         return
+
+    from esdc.config_wizard import run_wizard
 
     run_wizard()

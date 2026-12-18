@@ -19,9 +19,15 @@ import json
 import logging
 import math
 import threading
+import time
+from _thread import LockType
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import requests
+
+from esdc import metrics
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +42,9 @@ _load_lock = threading.Lock()
 # Llama contexts are not thread-safe; every embed() call serializes on
 # this. The chat server can run corpus tools concurrently.
 _infer_lock = threading.Lock()
+# One active llama.cpp call and at most seven waiters per process. Bound
+# admission before lazy loading too: a cold start may download the weights.
+_embedding_slots = threading.BoundedSemaphore(8)
 _model: Any | None = None
 # Set once _close_model begins so a late _get_model() cannot start a
 # reload that would outlive the atexit handlers (that model would never
@@ -82,10 +91,26 @@ def _close_model() -> None:
         _load_lock.release()
 
 
+@contextmanager
+def _embedding_lock(lock: LockType) -> Iterator[None]:
+    """Let queued tools release DuckDB readers promptly after disconnect."""
+    from esdc.sql_worker import check_cancelled
+
+    start = time.monotonic()
+    while not lock.acquire(timeout=0.05):
+        check_cancelled()
+    try:
+        metrics.observe("embed_queue_ms", (time.monotonic() - start) * 1000)
+        check_cancelled()
+        yield
+    finally:
+        lock.release()
+
+
 def _get_model() -> Any:
     """Load (once) and return the llama.cpp embedding model."""
     global _model
-    with _load_lock:
+    with _embedding_lock(_load_lock):
         if _model is None:
             if _closing:
                 # Shutdown has begun; a model loaded now would outlive
@@ -121,6 +146,29 @@ def _get_model() -> Any:
         return _model
 
 
+class EmbeddingBusyError(RuntimeError):
+    """The process has reached its limit of queued and active local embeddings."""
+
+
+@contextmanager
+def _inference() -> Iterator[Any]:
+    """Hold one slot until native inference returns, even if the caller times out."""
+    from esdc.sql_worker import check_cancelled
+
+    check_cancelled()
+    if not _embedding_slots.acquire(blocking=False):
+        raise EmbeddingBusyError("[Embedding] local embedding queue full; retry later.")
+    try:
+        model = _get_model()
+        with _embedding_lock(_infer_lock):
+            # Shutdown may have closed this model while we waited for the lock.
+            if _closing:
+                raise RuntimeError("[Embedding] interpreter shutdown has begun.")
+            yield model
+    finally:
+        _embedding_slots.release()
+
+
 class InternalEmbedder:
     """llama.cpp-backed embedder. Always used for query-time similarity."""
 
@@ -129,17 +177,24 @@ class InternalEmbedder:
 
     def generate_embedding(self, text: str) -> list[float]:
         """Generate an embedding for a single text."""
-        model = _get_model()
-        with _infer_lock:
+        with _inference() as model:
             return [float(x) for x in model.embed(text)]
 
     def generate_embeddings_batch(self, texts: list[str]) -> list[list[float]]:
         """Generate embeddings for a batch of texts."""
         if not texts:
             return []
-        model = _get_model()
-        with _infer_lock:
+        with _inference() as model:
             return [[float(x) for x in vec] for vec in model.embed(texts)]
+
+
+def warmup_embeddings() -> None:
+    """Load and exercise the shared query model in this worker.
+
+    Opt in at startup via ``await asyncio.to_thread(warmup_embeddings)``.
+    First use may download weights. Load and inference errors reach the caller.
+    """
+    InternalEmbedder().generate_embedding(PROBE_TEXT)
 
 
 def _unreachable(backend: str, target: str, err: Exception) -> str:
@@ -372,10 +427,7 @@ def probe_mismatch(stored: list[float], current: list[float]) -> str | None:
         )
     sim = cosine(current, stored)
     if sim < PROBE_TOLERANCE:
-        return (
-            f"stored probe cosine {sim:.6f} is below the required "
-            f"{PROBE_TOLERANCE}"
-        )
+        return f"stored probe cosine {sim:.6f} is below the required {PROBE_TOLERANCE}"
     return None
 
 
@@ -384,7 +436,8 @@ def check_or_seed_probe(conn: Any, meta_table: str, embedder: Any) -> None:
 
     Seeds the probe when the column is NULL — that is the migration path
     for vector spaces created before probes existed. No-op when the meta
-    table has no row yet; the caller seeds the pin first.
+    table has no row yet; the caller seeds the pin first. The owning writer
+    (CorpusStore.ensure_tables) publishes the revision for the entire migration.
 
     Raises:
         ValueError: the embedder's dimension or direction disagrees with

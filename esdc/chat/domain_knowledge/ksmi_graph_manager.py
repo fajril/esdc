@@ -12,10 +12,11 @@ Lazy-initializes on first access. Thread-safe via module-level singleton.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from typing import Any
 
-from esdc.chat.domain_knowledge.ksmi_graph_builder import KSMIGraphBuilder
+from esdc.chat.domain_knowledge.ksmi_graph_builder import KSMI_INDEXES, KSMIGraphBuilder
 
 logger = logging.getLogger(__name__)
 
@@ -51,13 +52,15 @@ class KSMIGraphManager:
                     logger.error("[KSMI-KG] initialization_failed | error=%s", e)
                     raise
 
-    def _execute_cypher(self, cypher: str) -> list[list[Any]]:
+    def _execute_cypher(
+        self, cypher: str, parameters: dict[str, Any] | None = None
+    ) -> list[list[Any]]:
         """Execute a Cypher query and return result rows.
 
         Wraps LadybugDB's result iteration API which differs from
         the type stubs (uses has_next/get_next at runtime).
         """
-        result = self._builder.conn.execute(cypher)
+        result = self._builder.conn.execute(cypher, parameters)
         rows: list[list[Any]] = []
         while result.has_next():  # type: ignore[union-attr]
             rows.append(result.get_next())  # type: ignore[union-attr]
@@ -77,8 +80,8 @@ class KSMIGraphManager:
     ) -> list[dict[str, Any]]:
         """Find entities using BM25 full-text search.
 
-        Uses Indonesian stemmer for Indonesian/English queries.
-        Searches across code, name, aliases, definition, and entity_type.
+        Native FTS uses the Indonesian stemmer. Offline BM25 searches
+        literal words in the same table-specific properties.
 
         Args:
             query: Search string (e.g., "reserves", "cadangan", "E0")
@@ -90,69 +93,10 @@ class KSMIGraphManager:
             List of dicts with node properties and relevance scores.
         """
         self._ensure_initialized()
-        index_map = {
-            "KSMIEntity": "entity_fts",
-            "ProjectLevel": "level_fts",
-            "VolumeType": "volume_fts",
-            "VolumeSubstance": "substance_fts",
-            "KSMIFrameworkNode": "framework_fts",
-        }
-        idx = index_map.get(table, "entity_fts")
-        escaped = query.replace("'", "\\'")
-        return_cols_map = {
-            "KSMIEntity": (
-                "node.code, node.name, node.aliases, "
-                "node.definition, node.entity_type, score"
-            ),
-            "ProjectLevel": (
-                "node.code, node.name, "
-                "node.project_classification, node.definition, score"
-            ),
-            "VolumeType": "node.code, node.name, node.description, score",
-            "VolumeSubstance": (
-                "node.code, node.name, node.substance, node.volume_category, score"
-            ),
-            "KSMIFrameworkNode": (
-                "node.code, node.name, node.aliases, node.definition, score"
-            ),
-        }
-        return_cols = return_cols_map.get(table, return_cols_map["KSMIEntity"])
-        cypher = (
-            f"CALL QUERY_FTS_INDEX('{table}', '{idx}', '{escaped}', "
-            f"top := {top_k}) RETURN {return_cols}"
-        )
         try:
-            raw_rows = self._execute_cypher(cypher)
-            rows: list[dict[str, Any]] = []
-            for row in raw_rows:
-                row_dict: dict[str, Any] = {"code": row[0], "name": row[1]}
-                if table == "KSMIEntity":
-                    row_dict["aliases"] = row[2]
-                    row_dict["definition"] = row[3]
-                    row_dict["entity_type"] = row[4]
-                    row_dict["score"] = row[5]
-                elif table == "ProjectLevel":
-                    row_dict["project_classification"] = row[2]
-                    row_dict["definition"] = row[3]
-                    row_dict["score"] = row[4]
-                elif table == "VolumeType":
-                    row_dict["description"] = row[2]
-                    row_dict["score"] = row[3]
-                elif table == "VolumeSubstance":
-                    row_dict["substance"] = row[2]
-                    row_dict["volume_category"] = row[3]
-                    row_dict["score"] = row[4]
-                elif table == "KSMIFrameworkNode":
-                    row_dict["aliases"] = row[2]
-                    row_dict["definition"] = row[3]
-                    row_dict["score"] = row[4]
-                else:
-                    msg = f"Unknown table for FTS: {table}"
-                    raise ValueError(msg)
-                rows.append(row_dict)
-            return rows
+            return self._builder.search.find(table, query, top_k)
         except Exception as e:
-            logger.warning("[KSMI-KG] find_error | query=%s error=%s", query, e)
+            logger.warning("[KSMI-KG] find_error | error=%s", type(e).__name__)
             return []
 
     def find_all(self, query: str, top_k: int = 3) -> list[dict[str, Any]]:
@@ -167,13 +111,7 @@ class KSMIGraphManager:
         """
         all_results: list[dict[str, Any]] = []
         seen_codes: set[str] = set()
-        for table in [
-            "KSMIEntity",
-            "ProjectLevel",
-            "VolumeType",
-            "VolumeSubstance",
-            "KSMIFrameworkNode",
-        ]:
+        for table in KSMI_INDEXES:
             results = self.find(query, top_k=top_k, table=table)
             for r in results:
                 code = r.get("code", "")
@@ -195,26 +133,7 @@ class KSMIGraphManager:
         Returns:
             List of target node properties.
         """
-        self._ensure_initialized()
-        escaped = entity_code.replace("'", "\\'")
-        cypher = (
-            f"MATCH (e {{code: '{escaped}'}})-[:{rel_type}]->(target) "
-            f"RETURN target.code, target.name, "
-            f"labels(target)[0] AS target_type"
-        )
-        try:
-            raw_rows = self._execute_cypher(cypher)
-            return [
-                {"code": row[0], "name": row[1], "type": row[2]} for row in raw_rows
-            ]
-        except Exception as e:
-            logger.warning(
-                "[KSMI-KG] traverse_error | entity=%s rel=%s error=%s",
-                entity_code,
-                rel_type,
-                e,
-            )
-            return []
+        return self._traverse(entity_code, rel_type, reverse=False)
 
     def traverse_reverse(self, entity_code: str, rel_type: str) -> list[dict[str, Any]]:
         """Traverse reverse relationships (incoming edges).
@@ -226,25 +145,26 @@ class KSMIGraphManager:
         Returns:
             List of source node properties.
         """
+        return self._traverse(entity_code, rel_type, reverse=True)
+
+    def _traverse(
+        self, entity_code: str, rel_type: str, *, reverse: bool
+    ) -> list[dict[str, Any]]:
+        if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", rel_type):
+            return []
         self._ensure_initialized()
-        escaped = entity_code.replace("'", "\\'")
+        edge = f"<-[:{rel_type}]-" if reverse else f"-[:{rel_type}]->"
         cypher = (
-            f"MATCH (source)-[:{rel_type}]->(target {{code: '{escaped}'}}) "
-            f"RETURN source.code, source.name, "
-            f"labels(source)[0] AS source_type"
+            f"MATCH (e {{code: $code}}){edge}(other) "
+            "RETURN other.code, other.name, label(other)"
         )
         try:
-            raw_rows = self._execute_cypher(cypher)
+            raw_rows = self._execute_cypher(cypher, {"code": entity_code})
             return [
                 {"code": row[0], "name": row[1], "type": row[2]} for row in raw_rows
             ]
         except Exception as e:
-            logger.warning(
-                "[KSMI-KG] traverse_reverse_error | entity=%s rel=%s error=%s",
-                entity_code,
-                rel_type,
-                e,
-            )
+            logger.warning("[KSMI-KG] traverse_error | error=%s", type(e).__name__)
             return []
 
     def query(self, cypher: str) -> list[dict[str, Any]]:
@@ -268,11 +188,7 @@ class KSMIGraphManager:
                 rows.append(row_dict)
             return rows
         except Exception as e:
-            logger.warning(
-                "[KSMI-KG] query_error | cypher=%s error=%s",
-                cypher[:80],
-                e,
-            )
+            logger.warning("[KSMI-KG] query_error | error=%s", type(e).__name__)
             return []
 
     def find_levels(self, project_class: str | None = None) -> list[dict[str, Any]]:
@@ -287,22 +203,17 @@ class KSMIGraphManager:
             List of project level properties.
         """
         self._ensure_initialized()
+        cypher = "MATCH (l:ProjectLevel)"
         if project_class:
-            escaped = project_class.replace("'", "\\'")
-            cypher = (
-                f"MATCH (l:ProjectLevel)"
-                f" WHERE l.project_classification CONTAINS '{escaped}'"
-                f" RETURN l.code, l.name, l.is_pod_approved, "
-                f"l.is_pse_approved, l.project_classification"
-            )
-        else:
-            cypher = (
-                "MATCH (l:ProjectLevel)"
-                " RETURN l.code, l.name, l.is_pod_approved,"
-                " l.is_pse_approved, l.project_classification"
-            )
+            cypher += " WHERE l.project_classification CONTAINS $project_class"
+        cypher += (
+            " RETURN l.code, l.name, l.is_pod_approved,"
+            " l.is_pse_approved, l.project_classification"
+        )
         try:
-            raw_rows = self._execute_cypher(cypher)
+            raw_rows = self._execute_cypher(
+                cypher, {"project_class": project_class} if project_class else None
+            )
             return [
                 {
                     "code": row[0],
@@ -314,7 +225,7 @@ class KSMIGraphManager:
                 for row in raw_rows
             ]
         except Exception as e:
-            logger.warning("[KSMI-KG] find_levels_error | error=%s", e)
+            logger.warning("[KSMI-KG] find_levels_error | error=%s", type(e).__name__)
             return []
 
     def get_transitions(self, from_level: str | None = None) -> list[dict[str, Any]]:
@@ -327,21 +238,14 @@ class KSMIGraphManager:
             List of transition dicts with from, to, condition, rule_note.
         """
         self._ensure_initialized()
+        cypher = "MATCH (from:ProjectLevel)-[r:CAN_TRANSITION_TO]->(to:ProjectLevel)"
         if from_level:
-            escaped = from_level.replace("'", "\\'")
-            cypher = (
-                f"MATCH (from:ProjectLevel {{code: '{escaped}'}})"
-                f"-[r:CAN_TRANSITION_TO]->(to:ProjectLevel)"
-                f" RETURN from.code, to.code, r.condition, r.rule_note"
-            )
-        else:
-            cypher = (
-                "MATCH (from:ProjectLevel)"
-                "-[r:CAN_TRANSITION_TO]->(to:ProjectLevel)"
-                " RETURN from.code, to.code, r.condition, r.rule_note"
-            )
+            cypher += " WHERE from.code = $code"
+        cypher += " RETURN from.code, to.code, r.condition, r.rule_note"
         try:
-            raw_rows = self._execute_cypher(cypher)
+            raw_rows = self._execute_cypher(
+                cypher, {"code": from_level} if from_level else None
+            )
             return [
                 {
                     "from": row[0],
@@ -352,7 +256,9 @@ class KSMIGraphManager:
                 for row in raw_rows
             ]
         except Exception as e:
-            logger.warning("[KSMI-KG] get_transitions_error | error=%s", e)
+            logger.warning(
+                "[KSMI-KG] get_transitions_error | error=%s", type(e).__name__
+            )
             return []
 
     def format_reachability(self, highlight: str | None = None) -> str:

@@ -1,7 +1,7 @@
 """Semantic search resolver for ESDC using DuckDB VSS extension.
 
-Provides semantic search capabilities for project_remarks
-using vector embeddings and HNSW index for fast similarity search.
+Provides exact cosine search over project_remarks. Writers also maintain
+the HNSW index for callers explicitly using approximate distance queries.
 """
 
 from __future__ import annotations
@@ -9,12 +9,14 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import math
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
+from esdc import data_cache
 from esdc.configs import Config
 from esdc.dbmanager import get_duckdb_connection
 from esdc.embedders import InternalEmbedder
@@ -39,6 +41,21 @@ class SemanticResolver:
         "(embedding_model VARCHAR, dim INTEGER, probe_vec JSON)"
     )
     DEFAULT_LIMIT = 10
+    _TEXT_FILTERS = (
+        "field_name",
+        "pod_name",
+        "wk_name",
+        "province",
+        "basin128",
+        "project_class",
+        "project_stage",
+        "project_level",
+        "operator_name",
+        "operator_group",
+        "wk_subgroup",
+        "wk_regionisasi_ngi",
+        "wk_area_perwakilan_skkmigas",
+    )
 
     def __init__(
         self,
@@ -65,37 +82,32 @@ class SemanticResolver:
         self._read_only = read_only
         self._conn: duckdb.DuckDBPyConnection | None = None
         self._embedder = embedder if embedder is not None else InternalEmbedder()
-        self._pin_verified_sig: tuple[int, int] | None = None
+        self._pin_verified_sig: str | None = None
+        self._reader_revision: str | None = None
 
-    def _db_signature(self) -> tuple[int, int] | None:
-        """Identity of the DB file: (mtime_ns, size). None if it does not exist.
-
-        Changes when esdc fetch/reload replaces or rewrites esdc.duckdb, which is
-        exactly when a memoized pin check must be re-run.
-        """
-        try:
-            st = self._db_path.stat()
-        except OSError:
-            return None
-        return (st.st_mtime_ns, st.st_size)
+    def _db_signature(self) -> str:
+        """Scope pin verification to the same file, WAL and revision as search."""
+        return data_cache.data_revision(self._db_path)
 
     def _get_connection(self) -> duckdb.DuckDBPyConnection:
-        """Get or create DuckDB connection with VSS extension loaded.
-
-        Includes health check to detect stale connections after DB file
-        replacement (e.g. during esdc fetch).
-        """
+        """Get or create a DuckDB connection with VSS loaded."""
         if self._conn is not None:
             try:
-                self._conn.execute("SELECT 1")
-            except Exception:
+                # Checks the native handle without dispatching a SQL query.
+                self._conn.query_progress()
+            except duckdb.ConnectionException:
                 logger.info("[Semantic] Stale connection detected, reconnecting")
                 with contextlib.suppress(Exception):
                     self._conn.close()
                 self._conn = None
 
         if self._conn is None:
+            # Bind the memo to the file we are about to open. A replacement
+            # between the availability check and pin validation must never
+            # certify the new file using a probe read from the old handle.
+            revision = self._db_signature() if self._read_only else None
             self._conn = get_duckdb_connection(self._db_path, read_only=self._read_only)
+            self._reader_revision = revision
             logger.debug("[Semantic] DuckDB connection established with VSS extension")
         return self._conn
 
@@ -121,14 +133,17 @@ class SemanticResolver:
             embedder cannot be verified, else None. Query paths must degrade
             rather than raise, matching _embeddings_available.
         """
-        sig = self._db_signature()
-        if sig is not None and sig == self._pin_verified_sig:
-            return None
-
         from esdc.embedders import PROBE_TEXT, probe_mismatch
 
         try:
             conn = self._get_connection()
+            sig = self._db_signature()
+            if self._read_only and sig != self._reader_revision:
+                # The path changed during or after open. Verify the current
+                # handle, but do not reuse or publish a memo for either file.
+                sig = None
+            if sig is not None and sig == self._pin_verified_sig:
+                return None
             columns = conn.execute(
                 "SELECT column_name FROM information_schema.columns "
                 "WHERE table_name = ?",
@@ -285,6 +300,9 @@ class SemanticResolver:
         except Exception as e:
             logger.error("[Semantic] failed to create table | error=%s", e)
             return False
+        finally:
+            # Migration and pin changes autocommit, including on partial failure.
+            data_cache.bump_data_revision(self._db_path)
 
     def count_documents_with_remarks(
         self,
@@ -328,6 +346,7 @@ class SemanticResolver:
         """
         self._require_writable()
         conn = self._get_connection()
+        attempted_write = False
 
         try:
             # Fetch documents with remarks and contextual data
@@ -398,6 +417,7 @@ class SemanticResolver:
                             embedding,
                         ]
                     )
+                attempted_write = True
                 conn.executemany(
                     f"""
                     INSERT OR REPLACE INTO {self.EMBEDDING_TABLE}
@@ -433,6 +453,10 @@ class SemanticResolver:
         except Exception as e:
             logger.error("[Semantic] generation failed | error=%s", e)
             return {"status": "error", "message": str(e)}
+        finally:
+            # Earlier batches can remain committed if a later batch fails.
+            if attempted_write:
+                data_cache.bump_data_revision(self._db_path)
 
     def _require_writable(self) -> None:
         if self._read_only:
@@ -519,6 +543,13 @@ class SemanticResolver:
         Returns:
             Dict with status and results including all contextual columns
         """
+        embedding = self._verified_query_embedding(query)
+        if isinstance(embedding, dict):
+            return embedding
+        return self._search_vectors(embedding, limit, filters)
+
+    def _verified_query_embedding(self, query: str) -> list[float] | dict[str, Any]:
+        """Check availability and the stored pin once, before embedding the query."""
         unavailable = self._embeddings_available()
         if unavailable is not None:
             return unavailable
@@ -527,24 +558,20 @@ class SemanticResolver:
         if mismatch is not None:
             return mismatch
 
-        # Generate query embedding
-        query_embedding = self._embedder.generate_embedding(query)
-
-        return self.search_by_embedding(query_embedding, limit, filters)
+        return self._embedder.generate_embedding(query)
 
     def _embeddings_available(self) -> dict[str, Any] | None:
         """Check whether the embeddings table exists and has rows.
 
         Returns the ``not_available`` response dict if there are no
-        embeddings yet, otherwise ``None``. Shared by ``search_by_text``
-        (checked before the query is embedded, so no Ollama call is
-        needed when there's nothing to search) and ``search_by_embedding``.
+        embeddings yet, otherwise ``None``. Shared by direct vector searches
+        and both text paths before any model work.
         """
         try:
             conn = self._get_connection()
-            check = conn.execute(f"""
-                SELECT COUNT(*) FROM {self.EMBEDDING_TABLE}
-            """).fetchone()
+            check = conn.execute(
+                f"SELECT 1 FROM {self.EMBEDDING_TABLE} LIMIT 1"
+            ).fetchone()
         except Exception:
             # Table doesn't exist yet (e.g. fresh DB, `esdc reload` never
             # run) or the DB file itself is absent — that's just another
@@ -552,7 +579,7 @@ class SemanticResolver:
             # the file, so the connect error must degrade here too.
             check = None
 
-        if check is None or check[0] == 0:
+        if check is None:
             return {
                 "status": "not_available",
                 "message": "No embeddings found. Run 'esdc reload' to generate embeddings.",  # noqa: E501
@@ -591,67 +618,40 @@ class SemanticResolver:
         Returns:
             Dict with status and results including all contextual columns
         """
-        try:
-            # Check if embeddings table exists and has data
-            unavailable = self._embeddings_available()
-            if unavailable is not None:
-                return unavailable
+        unavailable = self._embeddings_available()
+        if unavailable is not None:
+            return unavailable
+        return self._search_vectors(query_embedding, limit, filters)
 
+    def _project_filters(self, filters: dict[str, Any] | None) -> tuple[str, list[Any]]:
+        """Apply the same project scope to both candidate lists before RRF."""
+        conditions = ["table_name = 'project_resources'"]
+        params: list[Any] = []
+        if filters:
+            if "report_year" in filters:
+                conditions.append("report_year = ?")
+                params.append(filters["report_year"])
+            for column in self._TEXT_FILTERS:
+                if column in filters:
+                    conditions.append(f"{column} ILIKE ?")
+                    params.append(f"%{filters[column]}%")
+        return " AND ".join(conditions), params
+
+    def _search_vectors(
+        self, query_embedding: list[float], limit: int, filters: dict[str, Any] | None
+    ) -> dict[str, Any]:
+        """Rank all matching rows after the public entry point checked availability."""
+        try:
+            dim = len(query_embedding)
+            if not any(query_embedding) or not all(map(math.isfinite, query_embedding)):
+                raise ValueError("Query embedding must be a finite nonzero vector.")
             conn = self._get_connection()
 
-            # Build WHERE clause from filters
-            where_conditions = ["table_name = 'project_resources'"]
-            where_params: list[Any] = []
+            where_clause, where_params = self._project_filters(filters)
 
-            if filters:
-                if "report_year" in filters:
-                    where_conditions.append("report_year = ?")
-                    where_params.append(filters["report_year"])
-                if "field_name" in filters:
-                    where_conditions.append("field_name ILIKE ?")
-                    where_params.append(f"%{filters['field_name']}%")
-                if "pod_name" in filters:
-                    where_conditions.append("pod_name ILIKE ?")
-                    where_params.append(f"%{filters['pod_name']}%")
-                if "wk_name" in filters:
-                    where_conditions.append("wk_name ILIKE ?")
-                    where_params.append(f"%{filters['wk_name']}%")
-                if "province" in filters:
-                    where_conditions.append("province ILIKE ?")
-                    where_params.append(f"%{filters['province']}%")
-                if "basin128" in filters:
-                    where_conditions.append("basin128 ILIKE ?")
-                    where_params.append(f"%{filters['basin128']}%")
-                if "project_class" in filters:
-                    where_conditions.append("project_class ILIKE ?")
-                    where_params.append(f"%{filters['project_class']}%")
-                if "project_stage" in filters:
-                    where_conditions.append("project_stage ILIKE ?")
-                    where_params.append(f"%{filters['project_stage']}%")
-                if "project_level" in filters:
-                    where_conditions.append("project_level ILIKE ?")
-                    where_params.append(f"%{filters['project_level']}%")
-                if "operator_name" in filters:
-                    where_conditions.append("operator_name ILIKE ?")
-                    where_params.append(f"%{filters['operator_name']}%")
-                if "operator_group" in filters:
-                    where_conditions.append("operator_group ILIKE ?")
-                    where_params.append(f"%{filters['operator_group']}%")
-                if "wk_subgroup" in filters:
-                    where_conditions.append("wk_subgroup ILIKE ?")
-                    where_params.append(f"%{filters['wk_subgroup']}%")
-                if "wk_regionisasi_ngi" in filters:
-                    where_conditions.append("wk_regionisasi_ngi ILIKE ?")
-                    where_params.append(f"%{filters['wk_regionisasi_ngi']}%")
-                if "wk_area_perwakilan_skkmigas" in filters:
-                    where_conditions.append("wk_area_perwakilan_skkmigas ILIKE ?")
-                    where_params.append(f"%{filters['wk_area_perwakilan_skkmigas']}%")
-
-            where_clause = " AND ".join(where_conditions)
-
-            # Build query using manual cosine similarity calculation
-            # DuckDB's array_cosine_similarity requires fixed-size arrays
-            # We compute it manually: dot_product / (norm_a * norm_b)
+            # Bind one fixed-size vector. ORDER BY cosine distance ASC LIMIT
+            # would let VSS substitute an approximate HNSW scan, potentially
+            # losing filtered hits. Similarity DESC keeps exact top-k.
             sql = f"""
                 SELECT
                     project_id,
@@ -671,23 +671,15 @@ class SemanticResolver:
                     wk_regionisasi_ngi,
                     wk_area_perwakilan_skkmigas,
                     project_remarks,
-                    list_dot_product(embedding, ?::FLOAT[]) /
-                    (sqrt(list_dot_product(embedding,
-                    embedding))
-                    * sqrt(list_dot_product(?::FLOAT[], ?::FLOAT[])))
-                    as similarity
+                    array_cosine_similarity(embedding, ?::FLOAT[{dim}]) AS similarity
                 FROM {self.EMBEDDING_TABLE}
                 WHERE {where_clause}
+                  AND embedding IS NOT NULL
+                  AND array_inner_product(embedding, embedding) > 0
                 ORDER BY similarity DESC
                 LIMIT ?
             """
-            params = [
-                query_embedding,
-                query_embedding,
-                query_embedding,
-                *where_params,
-                limit,
-            ]
+            params = [query_embedding, *where_params, limit]
 
             result = conn.execute(sql, params).fetchall()
 
@@ -743,6 +735,7 @@ class SemanticResolver:
         if self._conn:
             self._conn.close()
             self._conn = None
+            self._reader_revision = None
 
     # =============================================================================
     # Hybrid Search Methods (vector + BM25 with RRF)
@@ -769,29 +762,18 @@ class SemanticResolver:
         conn = self._get_connection()
 
         try:
-            escaped_query = query.replace("'", "''")
-            where_conditions = ["table_name = 'project_resources'"]
-            where_params: list[Any] = []
+            where_clause, where_params = self._project_filters(filters)
 
-            if filters:
-                if "report_year" in filters:
-                    where_conditions.append("report_year = ?")
-                    where_params.append(filters["report_year"])
-                for col in (
-                    "field_name",
-                    "wk_name",
-                    "province",
-                    "basin128",
-                    "operator_name",
-                    "operator_group",
-                ):
-                    if col in filters:
-                        where_conditions.append(f"{col} ILIKE ?")
-                        where_params.append(f"%{filters[col]}%")
-
-            where_clause = " AND ".join(where_conditions)
-
+            # The FTS index is keyed by resource UUID. Several uncertainty
+            # levels can refer to one project/year, which gets one RRF vote.
             sql = f"""
+                WITH hits AS (
+                    SELECT project_id, report_year,
+                           max(fts_main_project_resources.match_bm25(uuid, ?))
+                               AS bm25_score
+                    FROM project_resources
+                    GROUP BY project_id, report_year
+                )
                 SELECT
                     pe.project_id,
                     pe.report_year,
@@ -807,24 +789,15 @@ class SemanticResolver:
                     pe.operator_name,
                     pe.operator_group,
                     pe.project_remarks,
-                    fts_main_project_resources.match_bm25(
-                        pe.project_id || '-' || CAST(pe.report_year AS VARCHAR),
-                        '{escaped_query}'
-                    ) as bm25_score
+                    hits.bm25_score
                 FROM {self.EMBEDDING_TABLE} pe
+                JOIN hits USING (project_id, report_year)
                 WHERE {where_clause}
-                AND EXISTS (
-                    SELECT 1 FROM project_resources pr
-                    WHERE fts_main_project_resources.match_bm25(
-                        pr.uuid, '{escaped_query}'
-                    ) IS NOT NULL
-                    AND pr.project_id = pe.project_id
-                    AND pr.report_year = pe.report_year
-                )
-                ORDER BY bm25_score DESC
+                  AND hits.bm25_score IS NOT NULL
+                ORDER BY hits.bm25_score DESC, pe.project_id, pe.report_year
                 LIMIT ?
             """
-            params = [*where_params, limit]
+            params = [query, *where_params, limit]
             result = conn.execute(sql, params).fetchall()
 
             results = []
@@ -932,35 +905,16 @@ class SemanticResolver:
         Returns:
             Dict with status, count, results
         """
-        # A missing/unreadable DB file or an empty embeddings table degrades to
-        # not_available here, before the pin check or query embedding, so the
-        # serving tool falls back to FTS instead of seeing an error envelope.
-        unavailable = self._embeddings_available()
-        if unavailable is not None:
-            return unavailable
+        embedding = self._verified_query_embedding(query)
+        if isinstance(embedding, dict):
+            return embedding
 
-        # Check if embeddings are available
-        mismatch = self._ensure_semantic_meta()
-        if mismatch is not None:
-            return mismatch
-
-        query_embedding = self._embedder.generate_embedding(query)
-
-        semantic_results_raw = self.search_by_embedding(
-            query_embedding, limit * 2, filters
-        )
-
-        # If embeddings not available, return not_available
-        if semantic_results_raw.get("status") == "not_available":
-            return {
-                "status": "not_available",
-                "message": (
-                    "No embeddings found. Run 'esdc reload' to generate embeddings."
-                ),
-                "results": [],
-            }
-
+        semantic_results_raw = self._search_vectors(embedding, limit * 2, filters)
         keyword_results_raw = self._keyword_search(query, limit * 2, filters)
+        vector_failed = semantic_results_raw["status"] == "error"
+        if not keyword_results_raw and vector_failed:
+            # A failed vector lookup cannot establish a cacheable empty result.
+            return semantic_results_raw
 
         semantic_items = []
         if semantic_results_raw.get("status") == "success":
@@ -990,8 +944,10 @@ class SemanticResolver:
                 "results": [],
             }
 
+        # Keep usable keyword matches, but let the next request retry the
+        # vector search instead of caching a partial ranking as a hybrid hit.
         return {
-            "status": "success",
+            "status": "fallback_to_fts" if vector_failed else "success",
             "query": query,
             "count": len(results),
             "results": results,

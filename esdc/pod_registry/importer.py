@@ -8,8 +8,13 @@ from pathlib import Path
 
 import openpyxl
 
+from esdc.data_cache import bump_data_revision
 from esdc.pod_registry.publish import publish_pod_registry
-from esdc.pod_registry.store import get_sqlite_connection, validate_revision_effect
+from esdc.pod_registry.store import (
+    get_esdc_sqlite_path,
+    get_sqlite_connection,
+    validate_revision_effect,
+)
 
 _REQUIRED_SHEETS = (
     "POD Record",
@@ -308,5 +313,6 @@ def import_pod_registry_workbook(
     finally:
         conn.close()
 
+    bump_data_revision(sqlite_path or get_esdc_sqlite_path())
     publish_pod_registry(sqlite_path=sqlite_path)
     return counts

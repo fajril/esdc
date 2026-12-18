@@ -6,170 +6,104 @@ import hashlib
 import json
 import logging
 import re
-import shutil
 import threading
+from collections.abc import Callable
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from time import perf_counter
 from typing import Annotated, Any
+from weakref import WeakValueDictionary
 
 # Third-party
 import diskcache
 import duckdb
 from langchain.tools import tool
+from pydantic import Field
 
 # First-party (no circular deps — doc_schema.py only imports yaml/stdlib)
 from esdc.chat.domain_knowledge.doc_schema import enum_values, render_tool_context
+from esdc.configs import Config
+from esdc.data_cache import bump_data_revision, data_revision, is_cacheable_sql
+from esdc.metrics import current_request, observe
+from esdc.query_results import (
+    MAX_QUERY_ROWS,
+    SQL_TIMEOUT,
+    database_tool,
+    fetch_preview,
+    share_query,
+)
+from esdc.sql_worker import SqlQueueFull, check_cancelled, run_sql_worker
 
 logger = logging.getLogger("esdc.chat.tools")
 
-# Maximum rows to return to prevent context window overflow
-MAX_QUERY_ROWS = 50
+_MAX_SEARCH_RESULTS = 100
+_SearchLimit = Annotated[int, Field(ge=1, le=_MAX_SEARCH_RESULTS)]
 
 _sql_cache: diskcache.Cache | None = None
 _tool_cache: diskcache.Cache | None = None
-
-_FTS_TABLES: dict[str, str] = {
-    "project_resources": "fts_main_project_resources",
-    "project_timeseries": "fts_main_project_timeseries",
-}
-
-_VIEW_TO_BASE: dict[str, tuple[str, str]] = {
-    "field_resources": ("project_resources", "field_id"),
-    "wa_resources": ("project_resources", "wk_id"),
-    "field_timeseries": ("project_timeseries", "field_id"),
-    "wa_timeseries": ("project_timeseries", "wk_id"),
-}
-
-_FTS_COLUMNS: set[str] = {
-    "project_name",
-    "field_name",
-    "wk_name",
-    "province",
-    "basin128",
-    "operator_name",
-    "project_remarks",
-    "vol_remarks",
-}
-
-_ILIKE_PATTERN = re.compile(
-    r"(\w+)\s+ILIKE\s+'%([^']+)%'",
-    re.IGNORECASE,
-)
+_cache_lock = threading.Lock()
+_MISSING = object()
+_FORMAT_VERSION = 3
 
 
 def _rewrite_with_fts(query: str) -> str:
-    """Rewrite ILIKE '%keyword%' patterns to use FTS match_bm25() where possible.
+    """Compatibility hook: a token index cannot prefilter arbitrary substrings.
 
-    Strategy:
-    - For base tables (project_resources, project_timeseries):
-      Add `fts_main_{table}.match_bm25(uuid, 'keyword') IS NOT NULL` condition
-    - For views (field_resources, wa_resources, etc.):
-      Add subquery filter against the base table's FTS index
-    - Always keep the original ILIKE as a secondary filter
+    Even a non-empty BM25 match can omit rows and change aggregates. Token
+    search is explicit in the semantic search tool and in caller-supplied SQL.
     """
-    ilike_matches = _ILIKE_PATTERN.findall(query)
-    if not ilike_matches:
-        return query
-
-    fts_eligible = [
-        (col, keyword) for col, keyword in ilike_matches if col in _FTS_COLUMNS
-    ]
-    if not fts_eligible:
-        return query
-
-    from_table_match = re.search(r"\bFROM\s+(\w+)", query, re.IGNORECASE)
-    if not from_table_match:
-        return query
-
-    table_name = from_table_match.group(1).lower()
-
-    if table_name in _FTS_TABLES:
-        fts_name = _FTS_TABLES[table_name]
-        keywords = " ".join(kw for _, kw in fts_eligible)
-        escape_kw = keywords.replace("'", "''")
-        fts_condition = f"{fts_name}.match_bm25(uuid, '{escape_kw}') IS NOT NULL"
-        where_match = re.search(r"\bWHERE\b", query, re.IGNORECASE)
-        if where_match:
-            insert_pos = where_match.end()
-            query = query[:insert_pos] + f" {fts_condition} AND" + query[insert_pos:]
-        else:
-            query += f" WHERE {fts_condition}"
-        logger.debug(
-            "[FTS] rewrite_base | table=%s keywords='%s'",
-            table_name,
-            keywords,
-        )
-
-    elif table_name in _VIEW_TO_BASE:
-        base_table, join_col = _VIEW_TO_BASE[table_name]
-        fts_name = _FTS_TABLES[base_table]
-        keywords = " ".join(kw for _, kw in fts_eligible)
-        escape_kw = keywords.replace("'", "''")
-        fts_subquery = (
-            f"SELECT {join_col} FROM {base_table} "
-            f"WHERE {fts_name}.match_bm25(uuid, '{escape_kw}') IS NOT NULL"
-        )
-        fts_condition = f"{join_col} IN ({fts_subquery})"
-        where_match = re.search(r"\bWHERE\b", query, re.IGNORECASE)
-        if where_match:
-            insert_pos = where_match.end()
-            query = query[:insert_pos] + f" {fts_condition} AND" + query[insert_pos:]
-        else:
-            query += f" WHERE {fts_condition}"
-        logger.debug(
-            "[FTS] rewrite_view | view=%s base=%s join=%s keywords='%s'",
-            table_name,
-            base_table,
-            join_col,
-            keywords,
-        )
-
     return query
 
 
 def _get_cache() -> diskcache.Cache:
-    """Get or create the SQL results cache.
-
-    The cache uses permanent storage (no TTL) because:
-    - ESDC data only changes when 'esdc reload' is run
-    - Cache is automatically invalidated via invalidate_sql_cache() during reload
-    - Between reloads, data is static so cache can persist indefinitely
-
-    Returns:
-        diskcache.Cache instance for sql_results directory
-    """
+    """Reuse the SQL cache handle across readers of the same cache directory."""
     global _sql_cache
-    if _sql_cache is None:
-        from esdc.configs import Config
-
-        cache_dir = Config.get_cache_dir() / "sql_results"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        _sql_cache = diskcache.Cache(
-            str(cache_dir), size_limit=500_000_000, statistics=True
-        )
-    return _sql_cache
+    cache_dir = str(Config.get_cache_dir() / "sql_results")
+    with _cache_lock:
+        if _sql_cache is None or _sql_cache.directory != cache_dir:
+            _sql_cache = diskcache.Cache(
+                cache_dir, size_limit=500_000_000, statistics=True
+            )
+        return _sql_cache
 
 
-def _get_cache_key(sql: str) -> str:
-    return hashlib.sha256(sql.encode()).hexdigest()
+def _get_cache_key(sql: str, db_path: str | Path | None = None) -> str:
+    revision = data_revision(db_path or Config.get_chat_db_path())
+    scope = "server" if current_request.get() is not None else "local"
+    payload = f"sql:{_FORMAT_VERSION}:{scope}:{MAX_QUERY_ROWS}:{revision}:{sql}"
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def _get_tool_cache() -> diskcache.Cache:
-    """Get or create the tool results cache (for non-SQL tools).
-
-    Same pattern as SQL cache: permanent storage, invalidated on esdc reload.
-    """
+    """Reuse the tool cache handle; data revisions select the current keys."""
     global _tool_cache
-    if _tool_cache is None:
-        from esdc.configs import Config
+    cache_dir = str(Config.get_cache_dir() / "tool_results")
+    with _cache_lock:
+        if _tool_cache is None or _tool_cache.directory != cache_dir:
+            _tool_cache = diskcache.Cache(
+                cache_dir, size_limit=500_000_000, statistics=True
+            )
+        return _tool_cache
 
-        cache_dir = Config.get_cache_dir() / "tool_results"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        _tool_cache = diskcache.Cache(
-            str(cache_dir), size_limit=500_000_000, statistics=True
-        )
-    return _tool_cache
+
+def _lookup(cache: diskcache.Cache, key: str, kind: str = "tool") -> str | None:
+    """Use a single DiskCache lookup so statistics include misses."""
+    value = cache.get(key, _MISSING)
+    if isinstance(value, str):
+        observe(f"{kind}_cache_hit")
+        return value
+    observe(f"{kind}_cache_miss")
+    return None
+
+
+def _save_tool_result(cache: diskcache.Cache, key: str, result: str) -> None:
+    check_cancelled()
+    cache.set(key, result)
 
 
 _corpus_embedder = None
+_embedder_lock = threading.Lock()
 
 
 def _get_corpus_embedder():
@@ -181,11 +115,12 @@ def _get_corpus_embedder():
     conflicts with the corpus CLI).
     """
     global _corpus_embedder
-    if _corpus_embedder is None:
-        from esdc.corpus.embedder import InternalEmbedder
+    with _embedder_lock:
+        if _corpus_embedder is None:
+            from esdc.corpus.embedder import InternalEmbedder
 
-        _corpus_embedder = InternalEmbedder()
-    return _corpus_embedder
+            _corpus_embedder = InternalEmbedder()
+        return _corpus_embedder
 
 
 _semantic_resolver_tls = threading.local()
@@ -208,11 +143,13 @@ def _get_semantic_resolver():
     ever affects that thread's own connection.
     """
     resolver = getattr(_semantic_resolver_tls, "resolver", None)
-    if resolver is None:
+    db_path = Config.get_chat_db_path()
+    if resolver is None or getattr(_semantic_resolver_tls, "path", None) != db_path:
         from esdc.search.semantic_resolver import SemanticResolver
 
-        resolver = SemanticResolver(read_only=True)
+        resolver = SemanticResolver(db_path=db_path, read_only=True)
         _semantic_resolver_tls.resolver = resolver
+        _semantic_resolver_tls.path = db_path
     return resolver
 
 
@@ -236,8 +173,6 @@ def _get_disk_cache_stats(
     Returns:
         Dict with cache diagnostics.
     """
-    from esdc.configs import Config
-
     cache_dir = Config.get_cache_dir() / cache_dir_name
 
     if not cache_dir.exists():
@@ -308,38 +243,47 @@ def get_tool_cache_stats() -> dict[str, Any]:
 
 
 def _tool_cache_key(tool_name: str, **kwargs: Any) -> str:
-    """Generate a deterministic cache key from tool name and arguments."""
-    sorted_args = json.dumps(kwargs, sort_keys=True, default=str)
-    return f"{tool_name}:{hashlib.sha256(sorted_args.encode()).hexdigest()}"
+    """Fingerprint the actual sources and options affecting the returned data."""
+    inputs: dict[str, Any] = {
+        "version": _FORMAT_VERSION,
+        "revision": data_revision(Config.get_chat_db_path()),
+        "args": kwargs,
+    }
+    if tool_name == "explore_entity":
+        inputs["graph"] = _knowledge_revision()
+    if tool_name == "search_remarks":
+        from esdc.embedders import MODEL_ID
+
+        inputs["model"] = MODEL_ID
+    if tool_name in {"search_documents", "aggregate_documents"}:
+        from esdc.corpus.store import _QUERY_INSTRUCT
+        from esdc.embedders import MODEL_ID
+
+        cfg = Config.get_corpus_config()
+        inputs["model"] = getattr(_get_corpus_embedder(), "model", MODEL_ID)
+        inputs["instruction"] = _QUERY_INSTRUCT if cfg.get("query_instruct") else ""
+        inputs["ranking"] = {
+            k: cfg.get(k)
+            for k in ("rerank", "rerank_model", "rerank_pool", "max_chunks_per_doc")
+        }
+    payload = json.dumps(inputs, sort_keys=True, default=str)
+    return f"{tool_name}:{hashlib.sha256(payload.encode()).hexdigest()}"
 
 
 def invalidate_tool_cache() -> None:
-    """Clear the tool results cache directory."""
-    global _tool_cache
-    if _tool_cache is not None:
-        _tool_cache.clear()
-        _tool_cache = None
-    from esdc.configs import Config
-    from esdc.dbmanager import _record_cache_invalidation
+    """Invalidate old results without unlinking an active worker's SQLite file."""
+    from esdc.dbmanager import _clear_disk_cache
 
-    cache_dir = Config.get_cache_dir() / "tool_results"
-    if cache_dir.exists():
-        shutil.rmtree(cache_dir)
-        logger.info("Tool cache invalidated: %s", cache_dir)
-    _record_cache_invalidation(cache_dir)
+    bump_data_revision()
+    _clear_disk_cache(Config.get_cache_dir() / "tool_results", _tool_cache)
 
 
 def reset_sql_cache() -> None:
-    """Reset the SQL results cache (in-memory + on-disk).
+    """Advance the shared revision even when this writer has no open cache."""
+    from esdc.dbmanager import _clear_disk_cache
 
-    Called by dbmanager after reload to ensure the stale diskcache.Cache
-    object doesn't serve outdated results.
-    """
-    global _sql_cache
-    if _sql_cache is not None:
-        _sql_cache.clear()
-        _sql_cache = None
-    logger.info("SQL cache reset (in-memory handle cleared)")
+    bump_data_revision()
+    _clear_disk_cache(Config.get_cache_dir() / "sql_results", _sql_cache)
 
 
 def _validate_table_name(name: str | None) -> str | None:
@@ -349,44 +293,69 @@ def _validate_table_name(name: str | None) -> str | None:
     """
     if not name:
         return None
-    if re.match(r"^[a-zA-Z0-9_-]+$", name):
+    if re.fullmatch(r"[a-zA-Z0-9_-]+", name):
         return name
     return None
 
 
-def get_db_connection(db_path: str | None = None) -> duckdb.DuckDBPyConnection:
+def get_db_connection(
+    db_path: str | None = None, *, isolated: bool = False
+) -> duckdb.DuckDBPyConnection:
     """Get a database connection.
 
     Caller is responsible for closing the connection.
     For context manager usage, wrap with 'with get_db_connection() as conn:'
     """
-    from pathlib import Path
-
     if not db_path:
-        from esdc.configs import Config
-
         db_path = str(Config.get_chat_db_path())
 
     path_obj = Path(db_path)
-    if not path_obj.exists():
+    if not path_obj.is_file():
         raise FileNotFoundError(
             f"Database file not found: {db_path}\n"
             f"Please run 'esdc fetch' to download the database, "
             f"or check your configuration in ~/.esdc/config.yaml"
         )
 
-    if path_obj.exists():
-        with open(path_obj, "rb") as f:
-            if f.read(6) == b"SQLite":
-                raise RuntimeError(
-                    f"Database at {db_path} is in SQLite format. "
-                    f"Run 'esdc fetch --save' to rebuild in DuckDB format."
-                )
+    with open(path_obj, "rb") as f:
+        if f.read(6) == b"SQLite":
+            raise RuntimeError(
+                f"Database at {db_path} is in SQLite format. "
+                f"Run 'esdc fetch --save' to rebuild in DuckDB format."
+            )
 
     from esdc.dbmanager import get_duckdb_connection
 
-    conn = get_duckdb_connection(db_path, read_only=True)
-    return conn
+    return get_duckdb_connection(db_path, read_only=True, isolated=isolated)
+
+
+@dataclass
+class _SqlRequest:
+    path: str
+    key: str | None
+    ttl: int
+    pending: str | None = None
+
+    def publish(self) -> None:
+        """Publish only complete results, using the revision observed at start."""
+        if self.key is not None and self.pending is not None:
+            _get_cache().set(self.key, self.pending, expire=self.ttl)
+
+
+def _prepare_sql(query: str, db_path: str | None) -> _SqlRequest:
+    # A model-supplied argument must never select a different server database,
+    # including a file already cached by the CLI. Authorize before cache lookup.
+    if current_request.get() is not None:
+        path = Config.get_chat_db_path().resolve()
+        if db_path and Path(db_path) != path:
+            raise PermissionError("Only the configured chat database is available.")
+    else:
+        path = (Path(db_path) if db_path else Config.get_chat_db_path()).resolve()
+    ttl = int(Config.get_sql_cache_ttl())
+    key = None
+    if ttl > 0 and path.is_file() and is_cacheable_sql(query):
+        key = _get_cache_key(query, path)
+    return _SqlRequest(str(path), key, ttl)
 
 
 @tool("SQL Executor")
@@ -394,7 +363,7 @@ async def execute_sql(
     query: Annotated[
         str, "A valid SQL SELECT query to execute against the ESDC database."
     ],
-    db_path: Annotated[str | None, "Optional path to the database file."] = None,
+    db_path: Annotated[str | None, "Local use only. Omit for server requests."] = None,
 ) -> str:
     """Execute a SQL query against the ESDC database.
 
@@ -408,128 +377,91 @@ async def execute_sql(
     This is an async tool that runs the query in a thread pool to avoid blocking
     the event loop, keeping the UI responsive during database operations.
     """
+    query = query.strip()
     try:
-        return await asyncio.wait_for(
-            asyncio.get_running_loop().run_in_executor(
-                None, _execute_sql_sync, query, db_path
-            ),
-            timeout=30,
-        )
+        request = await asyncio.to_thread(_prepare_sql, query, db_path)
+
+        async def run() -> str:
+            result = await run_sql_worker(
+                lambda: _execute_sql_sync(query, db_path, _request=request),
+                timeout=SQL_TIMEOUT,
+            )
+            # A cancelled or timed-out worker can finish just as interrupt()
+            # arrives. Only this successful await can publish its result.
+            if request.pending is not None:
+                await asyncio.to_thread(request.publish)
+            return result
+
+        return await share_query(request.key, run)
+    except SqlQueueFull as exc:
+        return f"Error: {exc}"
     except asyncio.TimeoutError:
-        logger.error("[SQL] Query timed out after 30s: %s", query[:80])
-        return "Error: Query timed out after 30 seconds. Try simplifying your query."
+        logger.warning("[SQL] Query timed out after %ss", SQL_TIMEOUT)
+        return (
+            f"Error: Query timed out after {SQL_TIMEOUT} seconds. "
+            "Try simplifying your query."
+        )
+    except Exception as e:
+        return f"Error: {e}"
 
 
-def _execute_sql_sync(query: str, db_path: str | None = None) -> str:
+def _execute_sql_sync(
+    query: str, db_path: str | None = None, *, _request: _SqlRequest | None = None
+) -> str:
     """Synchronous SQL execution (runs in thread pool to avoid blocking)."""
     query = query.strip()
 
-    if not query.lower().startswith("select"):
+    if not re.match(r"select\b", query, re.IGNORECASE):
         return "Error: Only SELECT queries are allowed. Attempted to execute: " + query
 
-    cache = _get_cache()
-    cache_key = _get_cache_key(query)
-    if cache_key in cache:
-        logger.debug("[SQL] cache_hit | query=%s", query[:80])
-        return str(cache[cache_key])
-
-    logger.debug("[SQL] cache_miss | query=%s", query[:80])
-
-    original_query = query
-    rewritten = _rewrite_with_fts(query)
-    if rewritten != query:
-        logger.debug("[FTS] query_rewritten | original=%s", query[:80])
-        logger.debug("[FTS] query_rewritten | rewritten=%s", rewritten[:80])
-        query = rewritten
-
-    conn = None
     try:
-        conn = get_db_connection(db_path)
-        logger.debug("[SQL] connection_established")
+        request = _request or _prepare_sql(query, db_path)
+        if request.key is not None:
+            cached = _lookup(_get_cache(), request.key, "sql")
+            if cached is not None:
+                return cached
 
+        conn = get_db_connection(
+            request.path, isolated=current_request.get() is not None
+        )
+        start = perf_counter()
         try:
+            if ";" in query and len(conn.extract_statements(query)) != 1:
+                return "Error: Only SELECT queries are allowed. Use a single statement."
+            check_cancelled()
             result = conn.execute(query)
-            logger.debug("[SQL] query_executed")
-        except duckdb.Error as e:
-            fts_failed = "match_bm25" in query or "fts_main_" in query
-            if fts_failed and query != original_query:
-                logger.debug(
-                    "[FTS] fts_query_failed | falling back to original | error=%s",
-                    e,
-                )
-                query = original_query
-                result = conn.execute(query)
-                logger.debug("[SQL] query_executed (fallback)")
-            else:
-                raise
+            if not result.description:
+                return "Query executed successfully. No results to display."
+            header = " | ".join(col[0] for col in result.description)
+            rows, total = fetch_preview(result, MAX_QUERY_ROWS)
+        finally:
+            conn.close()
+            observe("sql_query_ms", (perf_counter() - start) * 1000)
 
-        if result.description:
-            columns = [description[0] for description in result.description]
-            rows = result.fetchall()
-            logger.debug("[SQL] rows_fetched | count=%d", len(rows))
-
-            if not rows:
-                has_fts_rewrite = query != original_query and (
-                    "match_bm25" in query or "fts_main_" in query
-                )
-                if has_fts_rewrite:
-                    logger.debug(
-                        "[FTS] zero_results_with_fts | falling back to original query"
-                    )
-                    result = conn.execute(original_query)
-                    if result.description:
-                        rows = result.fetchall()
-                        query = original_query
-                        logger.debug("[FTS] fallback_rows | count=%d", len(rows))
-                    if not rows:
-                        return "Query executed successfully. No results returned."
-                else:
-                    return "Query executed successfully. No results returned."
-
-            max_rows = 50
-            total_rows = len(rows)
-            if len(rows) > max_rows:
-                rows = rows[:max_rows]
-                truncated = True
-            else:
-                truncated = False
-
-            row_strings = []
-            for row in rows:
-                row_strings.append(" | ".join(str(value) for value in row))
-
-            header = " | ".join(columns)
-            separator = "-" * len(header)
-
-            formatted_result = f"{header}\n{separator}\n" + "\n".join(row_strings)
-            if truncated:
-                formatted_result += (
-                    f"\n\n... ({total_rows - max_rows} more rows not shown)"
-                )
-            formatted_result += f"\n\n({total_rows} rows returned)"
-
-            # Store result in cache (permanent storage - cleared only on esdc reload)
-            cache.set(cache_key, formatted_result)
-            logger.debug("[SQL] result_formatted_and_cached | rows=%d", total_rows)
-            return formatted_result
+        if not rows:
+            text = "Query executed successfully. No results returned."
         else:
-            return "Query executed successfully. No results to display."
+            lines = [header, "-" * len(header)]
+            lines.extend(" | ".join(map(str, row)) for row in rows)
+            if total > len(rows):
+                lines.append(f"\n... ({total - len(rows)} more rows not shown)")
+            lines.append(f"\n({total} rows returned)")
+            text = "\n".join(lines)
 
+        if request.key is not None:
+            request.pending = text
+            if _request is None:
+                request.publish()
+        return text
     except FileNotFoundError as e:
-        logger.debug("[SQL] file_not_found | error=%s", e)
         return str(e)
     except duckdb.Error as e:
-        logger.debug("[SQL] duckdb_error | error=%s", e)
-        return f"SQL Error: {str(e)}"
+        return f"SQL Error: {e}"
     except Exception as e:
-        logger.debug("[SQL] unexpected_error | error=%s", e)
-        return f"Error: {str(e)}"
-    finally:
-        if conn:
-            conn.close()
+        return f"Error: {e}"
 
 
-@tool("Schema Inspector")
+@database_tool("Schema Inspector")
 def get_schema(
     table_name: Annotated[
         str | None,
@@ -546,18 +478,16 @@ def get_schema(
 
     cache = _get_tool_cache()
     cache_key = _tool_cache_key("get_schema", table_name=safe_table_name)
-    if cache_key in cache:
-        logger.debug("[CACHE] hit | tool=get_schema key=%s", cache_key[:16])
-        return str(cache[cache_key])
-
-    logger.debug("[CACHE] miss | tool=get_schema key=%s", cache_key[:16])
+    cached = _lookup(cache, cache_key)
+    if cached is not None:
+        return cached
 
     conn = None
     try:
         conn = get_db_connection()
 
         if safe_table_name:
-            result = conn.execute(f"DESCRIBE {safe_table_name}")
+            result = conn.execute(f'DESCRIBE "{safe_table_name}"')
             columns = result.fetchall()
 
             if not columns:
@@ -572,28 +502,19 @@ def get_schema(
                 default_val = col[4] if col[4] is not None else ""
                 output += f"{col[0]} | {col[1]} | {nullable} | {default_val}\n"
 
-            cache.set(cache_key, output)
-            logger.debug("[CACHE] stored | tool=get_schema key=%s", cache_key[:16])
-            return output
         else:
             result = conn.execute(
-                "SELECT table_name as name "
-                "FROM information_schema.tables "
-                "WHERE table_schema = 'main'"
+                "SELECT table_name, string_agg(column_name, ', ' ORDER BY "
+                "ordinal_position) FROM information_schema.columns "
+                "WHERE table_schema = 'main' AND table_catalog = current_database() "
+                "GROUP BY table_name ORDER BY table_name"
             )
-            tables = result.fetchall()
-
             output = "Available tables:\n"
-            for table in tables:
-                tbl_name = table[0]
-                tbl_result = conn.execute(f"DESCRIBE {tbl_name}")
-                tbl_columns = tbl_result.fetchall()
-                col_names = ", ".join(col[0] for col in tbl_columns)
-                output += f"- {tbl_name}: {col_names}\n"
+            for name, columns_list in result.fetchall():
+                output += f"- {name}: {columns_list}\n"
 
-            cache.set(cache_key, output)
-            logger.debug("[CACHE] stored | tool=get_schema key=%s", cache_key[:16])
-            return output
+        _save_tool_result(cache, cache_key, output)
+        return output
 
     except FileNotFoundError as e:
         return str(e)
@@ -606,7 +527,7 @@ def get_schema(
             conn.close()
 
 
-@tool("Table Lister")
+@database_tool("Table Lister")
 def list_tables() -> str:
     """List all available tables and views in the ESDC database.
 
@@ -614,11 +535,9 @@ def list_tables() -> str:
     """
     cache = _get_tool_cache()
     cache_key = _tool_cache_key("list_tables")
-    if cache_key in cache:
-        logger.debug("[CACHE] hit | tool=list_tables key=%s", cache_key[:16])
-        return str(cache[cache_key])
-
-    logger.debug("[CACHE] miss | tool=list_tables key=%s", cache_key[:16])
+    cached = _lookup(cache, cache_key)
+    if cached is not None:
+        return cached
 
     conn = None
     try:
@@ -627,7 +546,7 @@ def list_tables() -> str:
         result = conn.execute(
             "SELECT table_name as name, table_type as type "
             "FROM information_schema.tables "
-            "WHERE table_schema = 'main' "
+            "WHERE table_schema = 'main' AND table_catalog = current_database() "
             "ORDER BY table_type, table_name"
         )
         items = result.fetchall()
@@ -642,11 +561,19 @@ def list_tables() -> str:
 
         if tables:
             output += "Tables:\n"
-            for table in tables:
-                count_result = conn.execute(f"SELECT COUNT(*) FROM {table[0]}")
-                count_row = count_result.fetchone()
-                count = count_row[0] if count_row else 0
-                output += f"  - {table[0]} ({count} rows)\n"
+            # Catalog estimates can include deleted rows. Batch exact counts,
+            # quoting catalog identifiers and keeping UNION depth bounded.
+            for start in range(0, len(tables), 128):
+                batch = tables[start : start + 128]
+                parts = []
+                for index, (name, _) in enumerate(batch):
+                    identifier = name.replace('"', '""')
+                    parts.append(
+                        f'SELECT {index} AS idx, count(*) FROM main."{identifier}"'
+                    )
+                counts = dict(conn.execute(" UNION ALL ".join(parts)).fetchall())
+                for index, (name, _) in enumerate(batch):
+                    output += f"  - {name} ({counts[index]} rows)\n"
 
         if views:
             output += "\nViews:\n"
@@ -659,8 +586,7 @@ def list_tables() -> str:
         if last_updated:
             output += f"\nData last updated: {last_updated}\n"
 
-        cache.set(cache_key, output)
-        logger.debug("[CACHE] stored | tool=list_tables key=%s", cache_key[:16])
+        _save_tool_result(cache, cache_key, output)
         return output
 
     except FileNotFoundError as e:
@@ -1188,7 +1114,7 @@ def search_problem_cluster(
         )
 
 
-@tool("Entity Resolver")
+@database_tool("Entity Resolver")
 def entity_resolver(
     query: Annotated[
         str,
@@ -1246,11 +1172,9 @@ def entity_resolver(
     cache_key = _tool_cache_key(
         "entity_resolver", query=query, return_multiple=return_multiple
     )
-    if cache_key in cache:
-        logger.debug("[CACHE] hit | tool=entity_resolver key=%s", cache_key[:16])
-        return str(cache[cache_key])
-
-    logger.debug("[CACHE] miss | tool=entity_resolver key=%s", cache_key[:16])
+    cached = _lookup(cache, cache_key)
+    if cached is not None:
+        return cached
 
     try:
         conn = get_db_connection()
@@ -1261,7 +1185,7 @@ def entity_resolver(
 
             result_str = json.dumps(result, indent=2, ensure_ascii=False)
             if result.get("status") in ("success", "ambiguous"):
-                cache.set(cache_key, result_str)
+                _save_tool_result(cache, cache_key, result_str)
                 logger.debug(
                     "[CACHE] stored | tool=entity_resolver key=%s", cache_key[:16]
                 )
@@ -1279,7 +1203,7 @@ def entity_resolver(
             }
         )
     except Exception as e:
-        logger.error("[KG] traversal_error | query=%s error=%s", query, e)
+        logger.error("[KG] traversal_error | error=%s", type(e).__name__)
         return json.dumps(
             {
                 "status": "failed",
@@ -1290,7 +1214,15 @@ def entity_resolver(
         )
 
 
-@tool("Spatial Resolver")
+def _spatial_limit(params: dict[str, Any], default: int) -> int:
+    """Apply the same limit to legacy requests with a nested target."""
+    value = int(params.get("limit", default))
+    if not 1 <= value <= _MAX_SEARCH_RESULTS:
+        raise ValueError(f"limit must be between 1 and {_MAX_SEARCH_RESULTS}")
+    return value
+
+
+@database_tool("Spatial Resolver")
 def resolve_spatial(
     query_type: Annotated[
         str,
@@ -1314,7 +1246,7 @@ def resolve_spatial(
         "For proximity queries: search radius in kilometers (default: 20).",
     ] = 20.0,
     limit: Annotated[
-        int,
+        _SearchLimit,
         "Maximum number of results to return (default: 10).",
     ] = 10,
     wk_name: Annotated[
@@ -1357,30 +1289,22 @@ def resolve_spatial(
 
     from esdc.search.spatial_resolver import SpatialResolver
 
-    logger.debug(
-        "[SPATIAL_START] query_type=%s | target=%s | radius_km=%s | wk_name=%s",
-        query_type,
-        target,
-        radius_km,
-        wk_name,
-    )
+    logger.debug("[SPATIAL_START] query_type=%s", query_type)
 
     cache = _get_tool_cache()
     cache_key = _tool_cache_key(
         "resolve_spatial",
         query_type=query_type,
-        target=str(target),
+        target=target,
         radius_km=radius_km,
         limit=limit,
         wk_name=wk_name,
     )
-    if cache_key in cache:
-        logger.debug("[CACHE] hit | tool=resolve_spatial key=%s", cache_key[:16])
-        return str(cache[cache_key])
+    cached = _lookup(cache, cache_key)
+    if cached is not None:
+        return cached
 
-    logger.debug("[CACHE] miss | tool=resolve_spatial key=%s", cache_key[:16])
-
-    resolver = SpatialResolver()
+    resolver = SpatialResolver(db_path=Config.get_chat_db_path())
 
     target_str: str = ""
     target_dict: dict[str, Any] = {}
@@ -1429,7 +1353,7 @@ def resolve_spatial(
                     long=float(params.get("long", 0.0)),
                     entity_type=params.get("entity_type", "field"),
                     radius_km=float(params.get("radius_km", radius_km)),
-                    limit=int(params.get("limit", limit)),
+                    limit=_spatial_limit(params, limit),
                 )
             except (json.JSONDecodeError, ValueError, TypeError) as e:
                 logger.debug("[SPATIAL_ERR] error=invalid_params")
@@ -1460,7 +1384,7 @@ def resolve_spatial(
                 result = resolver.find_adjacent_working_areas(
                     wk_name=params.get("wk_name", ""),
                     max_distance_km=float(params.get("max_distance_km", radius_km)),
-                    limit=int(params.get("limit", limit)),
+                    limit=_spatial_limit(params, limit),
                 )
             except (json.JSONDecodeError, ValueError, TypeError) as e:
                 logger.debug("[SPATIAL_ERR] error=invalid_params")
@@ -1512,16 +1436,15 @@ def resolve_spatial(
             "success",
             "no_results",
         ):
-            cache.set(cache_key, result_str)
+            _save_tool_result(cache, cache_key, result_str)
             logger.debug("[CACHE] stored | tool=resolve_spatial key=%s", cache_key[:16])
         return result_str
 
     except Exception as e:
         logger.error(
-            "[SPATIAL_ERR] query_failed | type=%s target=%s error=%s",
+            "[SPATIAL_ERR] query_failed | type=%s error=%s",
             query_type,
-            target,
-            e,
+            type(e).__name__,
         )
         return json.dumps(
             {
@@ -1543,7 +1466,67 @@ _CORPUS_INGEST_HINT = (
 )
 
 
-@tool("Semantic Search")
+_search_locks: WeakValueDictionary[str, Any] = WeakValueDictionary()
+
+
+def _cached_search(key: str, search: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """Run at most one lookup per source and key while a cache fill is in flight."""
+    cache = _get_tool_cache()
+    with _cache_lock:
+        lock = _search_locks.setdefault(key, threading.Lock())
+    while not lock.acquire(timeout=0.05):
+        check_cancelled()
+    try:
+        check_cancelled()
+        cached = _lookup(cache, key)
+        if cached is not None:
+            return json.loads(cached)
+        result = search()
+        if result.get("status") in ("success", "no_results"):
+            _save_tool_result(
+                cache, key, json.dumps(result, ensure_ascii=False, default=str)
+            )
+        return result
+    finally:
+        lock.release()
+
+
+def _search_remarks(query: str, limit: int, filters: dict[str, Any]) -> dict[str, Any]:
+    resolver = _get_semantic_resolver()
+    try:
+        return resolver.hybrid_search(query=query, limit=limit, filters=filters or None)
+    finally:
+        resolver.close()
+
+
+def _chat_corpus():
+    from esdc.corpus.store import CorpusStore
+
+    return CorpusStore(
+        db_path=Config.get_chat_db_path(),
+        embedder=_get_corpus_embedder(),
+        read_only=True,
+    )
+
+
+def _search_documents_result(
+    query: str, limit: int, filters: dict[str, Any]
+) -> dict[str, Any]:
+    """Share definitive document hits across both search tools."""
+
+    def search() -> dict[str, Any]:
+        store = _chat_corpus()
+        try:
+            store.validate_readiness("search")
+            return store.search(query=query, limit=limit, filters=filters or None)
+        finally:
+            store.close()
+
+    key = _tool_cache_key("search_documents", query=query, limit=limit, **filters)
+    return _cached_search(key, search)
+
+
+@database_tool("Semantic Search", timeout=120)
 def semantic_search(
     query: Annotated[
         str,
@@ -1556,7 +1539,7 @@ def semantic_search(
         "or single words. For those, use execute_sql with ILIKE on project_name.",
     ],
     limit: Annotated[
-        int,
+        _SearchLimit,
         "Maximum number of results (default: 10).",
     ] = 10,
     report_year: Annotated[
@@ -1680,61 +1663,32 @@ def semantic_search(
     if wk_area_perwakilan_skkmigas is not None:
         filters["wk_area_perwakilan_skkmigas"] = wk_area_perwakilan_skkmigas
 
-    cache = _get_tool_cache()
-    # v2 key: the return envelope changed from flat {status, ...} to
-    # {remarks, documents}. The tool cache is permanent on disk, so old
-    # flat-shape entries must never hit.
-    cache_key = _tool_cache_key(
-        "semantic_search_v2", query=query, limit=limit, **filters
-    )
-    if cache_key in cache:
-        logger.debug("[CACHE] hit | tool=semantic_search key=%s", cache_key[:16])
-        return str(cache[cache_key])
-
-    logger.debug("[CACHE] miss | tool=semantic_search key=%s", cache_key[:16])
-
-    resolver = _get_semantic_resolver()
-
     try:
-        remarks_result = resolver.hybrid_search(
-            query=query,
-            limit=limit,
-            filters=filters if filters else None,
+        key = _tool_cache_key("search_remarks", query=query, limit=limit, **filters)
+        remarks_result = _cached_search(
+            key, lambda: _search_remarks(query, limit, filters)
         )
-
-        # If embeddings not available, fallback to FTS search
+        # An empty keyword fallback is not a definitive semantic miss.
         if remarks_result.get("status") == "not_available":
-            logger.info("[Semantic] embeddings not available, falling back to FTS")
-            remarks_result = _search_remarks_via_fts(query, limit, "project_resources")
-
+            check_cancelled()
+            remarks_result = _search_remarks_via_fts(
+                query, limit, "project_resources", filters=filters
+            )
     except Exception as e:
-        logger.error("[Semantic] tool failed | query=%s error=%s", query, e)
+        logger.error("[Semantic] search failed | error=%s", type(e).__name__)
         remarks_result = {
             "status": "error",
             "message": str(e),
             "query": query,
         }
-    finally:
-        resolver.close()
 
-    # Fan out to the document corpus so issue/topic queries surface official
-    # documents too. A corpus failure must never break the remarks result.
-    documents_result: dict[str, Any] = {"status": "not_available"}
+    check_cancelled()
     from esdc.corpus.store import CorpusNotReadyError
 
     try:
-        from esdc.corpus.store import CorpusStore
-
-        store = CorpusStore(embedder=_get_corpus_embedder(), read_only=True)
-        try:
-            store.validate_readiness("search")
-            documents_result = store.search(
-                query=query,
-                limit=5,
-                filters=_map_remarks_filters_to_corpus(filters),
-            )
-        finally:
-            store.close()
+        documents_result = _search_documents_result(
+            query, 5, _map_remarks_filters_to_corpus(filters)
+        )
     except CorpusNotReadyError as e:
         logger.info("[SemanticSearch] corpus not ready: %s", e)
         documents_result = {
@@ -1742,40 +1696,29 @@ def semantic_search(
             "message": f"{e} {_CORPUS_INGEST_HINT}",
         }
     except Exception as e:
-        logger.warning("[SemanticSearch] corpus fan-out failed: %s", e)
+        logger.warning("[SemanticSearch] corpus fan-out failed: %s", type(e).__name__)
         documents_result = {"status": "error", "message": str(e)}
 
-    result_str = json.dumps(
+    return json.dumps(
         {"remarks": remarks_result, "documents": documents_result},
         indent=2,
         ensure_ascii=False,
         default=str,
     )
-    # Cache only when BOTH sections are definitive. The cache is not
-    # invalidated by `esdc corpus commit`, so caching a not_available/error
-    # documents section would freeze it even after a corpus is ingested.
-    if remarks_result.get("status") in (
-        "success",
-        "no_results",
-    ) and documents_result.get("status") in ("success", "no_results"):
-        cache.set(cache_key, result_str)
-        logger.debug("[CACHE] stored | tool=semantic_search key=%s", cache_key[:16])
-    return result_str
 
 
 def _search_remarks_via_fts(
     query: str,
     limit: int = 10,
     table_name: str | None = None,
+    filters: dict[str, Any] | None = None,
 ) -> dict:
     """Fallback FTS search on project_remarks when embeddings unavailable.
 
     Searches project_remarks using FTS match_bm25 for keyword-based results.
     """
-    from esdc.configs import Config
-
     target_table = table_name or "project_resources"
-    db_file = Config.get_db_file()
+    db_file = Config.get_chat_db_path()
 
     if not db_file.exists():
         return {
@@ -1786,35 +1729,43 @@ def _search_remarks_via_fts(
         }
 
     try:
-        # Use FTS to search project_remarks
-        escaped_query = query.replace("'", "''")
+        if target_table not in ("project_resources", "project_timeseries"):
+            raise ValueError("Unknown remarks table")
+        # fts_main_* is a schema containing match_bm25, not a table to join.
+        # Preserve the same scoping conditions as the semantic branch.
+        conditions = ["relevance_score IS NOT NULL"]
+        params: list[Any] = [query]
+        for column, value in (filters or {}).items():
+            if not _validate_table_name(column):
+                raise ValueError("Invalid filter column")
+            if column == "report_year":
+                conditions.append("pr.report_year = ?")
+                params.append(value)
+            else:
+                conditions.append(f'pr."{column}" ILIKE ?')
+                params.append(f"%{value}%")
         sql = f"""
             SELECT
                 pr.uuid,
                 pr.field_name,
                 pr.project_name,
                 SUBSTRING(pr.project_remarks, 1, 300) as source_text,
-                fts_main_{target_table}.match_bm25(
-                    pr.uuid, '{escaped_query}'
-                ) as relevance_score
+                fts_main_{target_table}.match_bm25(pr.uuid, ?) as relevance_score
             FROM {target_table} pr
-            JOIN fts_main_{target_table} ON fts_main_{target_table}.uuid = pr.uuid
-            WHERE fts_main_{target_table}.match_bm25(
-                pr.uuid, '{escaped_query}'
-            ) IS NOT NULL
+            WHERE {" AND ".join(conditions)}
             ORDER BY relevance_score DESC
-            LIMIT {limit}
+            LIMIT ?
         """
 
         from esdc.dbmanager import get_duckdb_connection
 
         conn = get_duckdb_connection(db_file, read_only=True)
         try:
-            df = conn.execute(sql).fetchdf()
+            rows = conn.execute(sql, [*params, limit]).fetchall()
         finally:
             conn.close()
 
-        if df is None or df.empty:
+        if not rows:
             return {
                 "status": "no_results",
                 "message": "No matching documents found via FTS fallback.",
@@ -1824,16 +1775,15 @@ def _search_remarks_via_fts(
 
         # Convert to results format matching semantic search
         results = []
-        for _, row in df.iterrows():
+        for uuid, field_name, project_name, source_text, score in rows:
+            text = str(source_text or "")
             results.append(
                 {
-                    "uuid": row.get("uuid", ""),
-                    "field_name": row.get("field_name", ""),
-                    "project_name": row.get("project_name", ""),
-                    "source_text": row.get("source_text", "")[:200] + "..."
-                    if len(str(row.get("source_text", ""))) > 200
-                    else str(row.get("source_text", "")),
-                    "similarity": round(float(row.get("relevance_score", 0)), 4),
+                    "uuid": uuid,
+                    "field_name": field_name,
+                    "project_name": project_name,
+                    "source_text": text[:200] + "..." if len(text) > 200 else text,
+                    "similarity": round(float(score), 4),
                 }
             )
 
@@ -1849,7 +1799,7 @@ def _search_remarks_via_fts(
         }
 
     except Exception as e:
-        logger.error("[Semantic] FTS fallback failed | query=%s error=%s", query, e)
+        logger.error("[Semantic] FTS fallback failed | error=%s", type(e).__name__)
         return {
             "status": "not_available",
             "message": (
@@ -1893,7 +1843,7 @@ def _doc_filters_from_args(**kwargs: Any) -> dict[str, Any]:
     return {k: v for k, v in kwargs.items() if v is not None}
 
 
-@tool("Document Search")
+@database_tool("Document Search", timeout=120)
 def search_documents(
     query: Annotated[
         str,
@@ -1901,7 +1851,7 @@ def search_documents(
         "(surat, minutes of meeting, berita acara). "
         "Example: 'persetujuan POD lapangan Duri 2025'.",
     ],
-    limit: Annotated[int, "Maximum results (default 5)."] = 5,
+    limit: Annotated[_SearchLimit, "Maximum results (default 5)."] = 5,
     doc_type: Annotated[str | None, f"Filter: {', '.join(_DOC_TYPE_VALUES)}."] = None,
     doc_topic: Annotated[
         str | None, f"Filter by business topic: {', '.join(_DOC_TOPIC_VALUES)}."
@@ -1958,27 +1908,10 @@ def search_documents(
         project_name=project_name,
     )
 
-    cache = _get_tool_cache()
-    cache_key = _tool_cache_key("search_documents", query=query, limit=limit, **filters)
-    if cache_key in cache:
-        logger.debug("[CACHE] hit | tool=search_documents key=%s", cache_key[:16])
-        return str(cache[cache_key])
-
-    logger.debug("[CACHE] miss | tool=search_documents key=%s", cache_key[:16])
-
-    store = None
     from esdc.corpus.store import CorpusNotReadyError
 
     try:
-        from esdc.corpus.store import CorpusStore
-
-        store = CorpusStore(embedder=_get_corpus_embedder(), read_only=True)
-        store.validate_readiness("search")
-        result = store.search(
-            query=query,
-            limit=limit,
-            filters=filters if filters else None,
-        )
+        result = _search_documents_result(query, limit, filters)
 
         if result.get("status") == "not_available":
             # Keep the store's diagnostic and append the actionable steps.
@@ -1989,16 +1922,10 @@ def search_documents(
                 else _CORPUS_INGEST_HINT
             )
 
-        result_str = json.dumps(result, indent=2, ensure_ascii=False, default=str)
-        if result.get("status") in ("success", "no_results"):
-            cache.set(cache_key, result_str)
-            logger.debug(
-                "[CACHE] stored | tool=search_documents key=%s", cache_key[:16]
-            )
-        return result_str
+        return json.dumps(result, indent=2, ensure_ascii=False, default=str)
 
     except CorpusNotReadyError as e:
-        logger.warning("[DocSearch] corpus not ready | query=%s error=%s", query, e)
+        logger.warning("[DocSearch] corpus not ready | error=%s", e)
         return json.dumps(
             {
                 "status": "not_available",
@@ -2007,7 +1934,7 @@ def search_documents(
             }
         )
     except Exception as e:
-        logger.error("[DocSearch] tool failed | query=%s error=%s", query, e)
+        logger.error("[DocSearch] tool failed | error=%s", type(e).__name__)
         return json.dumps(
             {
                 "status": "error",
@@ -2015,9 +1942,6 @@ def search_documents(
                 "query": query,
             }
         )
-    finally:
-        if store is not None:
-            store.close()
 
 
 # search_documents is a langchain StructuredTool; the LLM-facing text used
@@ -2033,7 +1957,7 @@ search_documents.description = (
 )
 
 
-@tool("Document Aggregator")
+@database_tool("Document Aggregator", timeout=120)
 def aggregate_documents(
     query: Annotated[
         str | None,
@@ -2055,11 +1979,13 @@ def aggregate_documents(
     ] = None,
     semantic_candidates: Annotated[
         int,
+        Field(ge=0, le=_MAX_SEARCH_RESULTS),
         "How many semantically-similar documents to return alongside the "
         "exact count. Does not affect count.",
     ] = 20,
     limit: Annotated[
-        int, "Max documents returned in list mode. Counts are always exhaustive."
+        _SearchLimit,
+        "Max documents returned in list mode. Counts are always exhaustive.",
     ] = 50,
     doc_type: Annotated[str | None, f"Filter: {', '.join(_DOC_TYPE_VALUES)}."] = None,
     doc_topic: Annotated[
@@ -2171,26 +2097,18 @@ def aggregate_documents(
         doc_number=doc_number,
     )
 
-    cache = _get_tool_cache()
-    cache_key = _tool_cache_key(
-        "aggregate_documents",
-        query=query,
-        mode=mode,
-        match=match,
-        group_by=group_by,
-        semantic_candidates=semantic_candidates,
-        limit=limit,
-        **filters,
-    )
-    if cache_key in cache:
-        logger.debug("[CACHE] hit | tool=aggregate_documents key=%s", cache_key[:16])
-        return str(cache[cache_key])
-
-    store = None
     from esdc.corpus.store import CorpusNotReadyError
 
     try:
-        from esdc.corpus.store import CorpusStore
+        options: dict[str, Any] = {
+            "query": query,
+            "mode": mode,
+            "match": match,
+            "group_by": group_by,
+            "semantic_candidates": semantic_candidates,
+            "limit": limit,
+        }
+        cache_key = _tool_cache_key("aggregate_documents", **options, **filters)
 
         # Operation-specific readiness: metadata-only and keyword-only queries
         # must not require the embedding column that semantic/hybrid consume.
@@ -2203,17 +2121,15 @@ def aggregate_documents(
         else:
             readiness_op = "aggregate_keyword"
 
-        store = CorpusStore(embedder=_get_corpus_embedder(), read_only=True)
-        store.validate_readiness(readiness_op)
-        result = store.aggregate(
-            query=query,
-            mode=mode,
-            match=match,
-            group_by=group_by,
-            semantic_candidates=semantic_candidates,
-            limit=limit,
-            filters=filters if filters else None,
-        )
+        def search() -> dict[str, Any]:
+            store = _chat_corpus()
+            try:
+                store.validate_readiness(readiness_op)
+                return store.aggregate(**options, filters=filters or None)
+            finally:
+                store.close()
+
+        result = _cached_search(cache_key, search)
 
         if result.get("status") == "not_available":
             store_msg = result.get("message")
@@ -2223,13 +2139,10 @@ def aggregate_documents(
                 else _CORPUS_INGEST_HINT
             )
 
-        result_str = json.dumps(result, indent=2, ensure_ascii=False, default=str)
-        if result.get("status") in ("success", "no_results"):
-            cache.set(cache_key, result_str)
-        return result_str
+        return json.dumps(result, indent=2, ensure_ascii=False, default=str)
 
     except CorpusNotReadyError as e:
-        logger.warning("[DocAggregate] corpus not ready | query=%s error=%s", query, e)
+        logger.warning("[DocAggregate] corpus not ready | error=%s", e)
         return json.dumps(
             {
                 "status": "not_available",
@@ -2238,11 +2151,8 @@ def aggregate_documents(
             }
         )
     except Exception as e:
-        logger.error("[DocAggregate] tool failed | query=%s error=%s", query, e)
+        logger.error("[DocAggregate] tool failed | error=%s", type(e).__name__)
         return json.dumps({"status": "error", "message": str(e), "query": query})
-    finally:
-        if store is not None:
-            store.close()
 
 
 # Same reasoning as search_documents.description above: the LLM-facing
@@ -2266,14 +2176,62 @@ args_schema.model_config["extra"] = "forbid"
 args_schema.model_rebuild(force=True)
 
 
-@tool("Document Reader")
+_DOC_PAGE_CHARS = 8_000
+_DOC_JSON_CHARS = 10_000
+
+
+def _document_page(doc: dict[str, Any], offset: int) -> str:
+    """Fit escaped Markdown and metadata inside a complete JSON envelope."""
+    markdown = doc.pop("markdown", None) or ""
+    total = doc["total_chars"]
+    for field in ("embedding_model", "raw_entities", "metadata"):
+        doc.pop(field, None)
+
+    def encode(length: int) -> str:
+        end = offset + length
+        doc.update(
+            offset=offset,
+            markdown=markdown[:length],
+            truncated=offset > 0 or end < total,
+            next_offset=end if end < total else None,
+        )
+        return json.dumps(
+            {"status": "success", "document": doc},
+            ensure_ascii=False,
+            separators=(",", ":"),
+            default=str,
+        )
+
+    output = encode(len(markdown))
+    if len(output) <= _DOC_JSON_CHARS:
+        return output
+    if len(encode(0)) > _DOC_JSON_CHARS - 512:
+        # Pathological metadata must still leave room for the citation and text.
+        doc = {
+            "doc_id": doc["doc_id"],
+            "file_name": str(doc.get("file_name") or "")[:512],
+            "total_chars": total,
+            "metadata_truncated": True,
+        }
+    lo, hi = 0, len(markdown)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if len(encode(mid)) <= _DOC_JSON_CHARS:
+            lo = mid
+        else:
+            hi = mid - 1
+    return encode(lo)
+
+
+@database_tool("Document Reader")
 def read_document(
     doc_id: Annotated[str, "doc_id returned by search_documents."],
     max_chars: Annotated[
-        int, "Truncate markdown to this many chars (default 20000)."
-    ] = 20000,
+        int, "Maximum Markdown characters per page (1–8000)."
+    ] = _DOC_PAGE_CHARS,
+    offset: Annotated[int, "Zero-based character position; use next_offset."] = 0,
 ) -> str:
-    """Fetch full markdown + metadata of one ingested document as JSON.
+    """Fetch Markdown and metadata of an ingested document as paginated JSON.
 
     Use this tool when:
     - search_documents returned a hit and the user needs the full document
@@ -2286,45 +2244,32 @@ def read_document(
     - document: Full metadata row (file_name, doc_type, doc_date, subject,
       sender, recipient, wk_name, field_name, project_name, ...) with
       markdown truncated to max_chars
-    - document.truncated: true when markdown was cut at max_chars
+    - document.truncated, total_chars, offset and next_offset. Continue with
+      offset=next_offset until next_offset is null.
 
     Examples:
-    - read_document("a1b2c3") -> full text of document a1b2c3
+    - read_document("a1b2c3") -> first page of document a1b2c3
     - read_document("a1b2c3", max_chars=5000) -> first 5000 chars only
     """
     store = None
     from esdc.corpus.store import CorpusNotReadyError
 
     try:
-        from esdc.corpus.store import CorpusStore
-
-        store = CorpusStore(embedder=_get_corpus_embedder(), read_only=True)
+        if offset < 0 or max_chars <= 0:
+            raise ValueError("offset must be non-negative and max_chars positive")
+        store = _chat_corpus()
         store.validate_readiness("document")
-        doc = store.get_document(doc_id)
+        doc = store.get_document(
+            doc_id, offset=offset, max_chars=min(max_chars, _DOC_PAGE_CHARS)
+        )
         if doc is None:
             logger.debug("[DocRead] not_found | doc_id=%s", doc_id)
             return json.dumps({"status": "not_found", "doc_id": doc_id})
 
-        # Drop fields that are noise for the chat agent: embedding
-        # bookkeeping and raw JSON-string blobs (raw_entities, metadata)
-        # whose useful parts are already promoted to top-level columns.
-        for noise_field in ("embedding_model", "raw_entities", "metadata"):
-            doc.pop(noise_field, None)
-        markdown = doc.get("markdown") or ""
-        doc["truncated"] = len(markdown) > max_chars
-        doc["markdown"] = markdown[:max_chars]
-        logger.debug(
-            "[DocRead] success | doc_id=%s truncated=%s", doc_id, doc["truncated"]
-        )
-        return json.dumps(
-            {"status": "success", "document": doc},
-            indent=2,
-            ensure_ascii=False,
-            default=str,
-        )
+        return _document_page(doc, offset)
 
     except CorpusNotReadyError as e:
-        logger.warning("[DocRead] corpus not ready | doc_id=%s error=%s", doc_id, e)
+        logger.warning("[DocRead] corpus not ready | error=%s", type(e).__name__)
         return json.dumps(
             {
                 "status": "not_available",
@@ -2333,7 +2278,7 @@ def read_document(
             }
         )
     except Exception as e:
-        logger.error("[DocRead] tool failed | doc_id=%s error=%s", doc_id, e)
+        logger.error("[DocRead] tool failed | error=%s", type(e).__name__)
         return json.dumps(
             {
                 "status": "error",
@@ -2397,7 +2342,7 @@ def _format_traverse_results(
     return "\n".join(lines)
 
 
-@tool("Knowledge Traversal")
+@database_tool("Knowledge Traversal")
 def knowledge_traversal(
     topic: Annotated[
         str,
@@ -2544,20 +2489,39 @@ def _query_graph(
     return base_output, matrix_text
 
 
-def _get_instance_graph():
-    """Seam for tests; returns the singleton instance graph manager."""
-    from esdc.chat.domain_knowledge.instance_graph import get_instance_graph
+def _knowledge_revision() -> tuple[str, str]:
+    from esdc.pod_registry.store import get_esdc_sqlite_path
 
-    return get_instance_graph()
+    return data_revision(Config.get_chat_db_path()), data_revision(
+        get_esdc_sqlite_path()
+    )
+
+
+@lru_cache(maxsize=1)
+def _graph_for_revision(revision: tuple[str, str]):
+    """Let calls in flight finish on their graph while new calls see a rebuild."""
+    from esdc.chat.domain_knowledge.instance_graph import InstanceGraphManager
+    from esdc.pod_registry.store import get_esdc_sqlite_path
+
+    return InstanceGraphManager(
+        sqlite_path=get_esdc_sqlite_path(), duckdb_path=Config.get_chat_db_path()
+    )
+
+
+def _get_instance_graph():
+    """Reuse a disposable graph only until the next learn or publish."""
+    return _graph_for_revision(_knowledge_revision())
 
 
 def _get_knowledge_context(
     entity_type: str, entity_id: str
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Fetch dossier (duckdb) and claims (sqlite) for one resolved entity."""
+    import sqlite3
+
     from esdc.knowledge.dossier import get_dossier
     from esdc.knowledge.store import KnowledgeStore
-    from esdc.pod_registry.store import get_sqlite_connection
+    from esdc.pod_registry.store import get_esdc_sqlite_path
 
     dossier = None
     conn = None
@@ -2571,10 +2535,17 @@ def _get_knowledge_context(
             conn.close()
 
     claims: list[dict[str, Any]] = []
-    sconn = get_sqlite_connection()
+    source = get_esdc_sqlite_path()
+    if not source.is_file():
+        return dossier, claims
+    sconn = sqlite3.connect(f"{source.resolve().as_uri()}?mode=ro", uri=True)
     try:
+        sconn.row_factory = sqlite3.Row
+        if not sconn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='kg_claim'"
+        ).fetchone():
+            return dossier, claims
         store = KnowledgeStore(sconn)
-        store.ensure_tables()
         claims = [
             {
                 "doc_id": c.doc_id,
@@ -2590,7 +2561,7 @@ def _get_knowledge_context(
     return dossier, claims
 
 
-@tool("Entity Knowledge Explorer")
+@database_tool("Entity Knowledge Explorer")
 def explore_entity(
     entity: Annotated[
         str,
@@ -2647,8 +2618,9 @@ def explore_entity(
     cache_key = _tool_cache_key(
         "explore_entity", entity=entity, entity_type=entity_type
     )
-    if cache_key in cache:
-        return str(cache[cache_key])
+    cached = _lookup(cache, cache_key)
+    if cached is not None:
+        return cached
 
     try:
         graph = _get_instance_graph()
@@ -2695,8 +2667,8 @@ def explore_entity(
             ensure_ascii=False,
             default=str,
         )
-        cache.set(cache_key, result)
+        _save_tool_result(cache, cache_key, result)
         return result
     except Exception as e:
-        logger.error("[ExploreEntity] failed | entity=%s error=%s", entity, e)
+        logger.error("[ExploreEntity] failed | error=%s", type(e).__name__)
         return json.dumps({"status": "error", "message": str(e)})

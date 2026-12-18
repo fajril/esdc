@@ -47,9 +47,10 @@ dependencies = [
     "llama-cpp-python>=0.3.0",
     "click>=8.0.0",
     # Web server
+    "anyio>=4.0.0",
     "fastapi>=0.100.0",
+    "starlette>=0.27.0",
     "uvicorn[standard]>=0.23.0",
-    "sse-starlette>=1.6.0",
     "real-ladybug>=0.15.3",
     # Machine Learning
     "scikit-learn>=1.3.0",

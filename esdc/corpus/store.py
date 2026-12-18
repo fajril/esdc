@@ -30,9 +30,7 @@ user data — the one exception is ``set_meta`` recreating
 ``document_chunks`` when the embedding dimension changes, since chunks
 are derived data reproducible from ``documents.markdown``.
 
-Follows the DuckDB VSS/FTS patterns in ``esdc.search.semantic_resolver``
-(HNSW index, manual cosine via ``list_dot_product``, BM25 FTS, RRF
-merge) rather than inventing new syntax.
+Uses DuckDB VSS/FTS for HNSW, cosine distance and BM25, with an RRF merge.
 """
 
 from __future__ import annotations
@@ -42,15 +40,19 @@ import hashlib
 import json
 import logging
 import sqlite3
+import threading
+from collections import OrderedDict
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
 import duckdb
 
+from esdc import data_cache
 from esdc.configs import Config
 from esdc.corpus.chunker import Chunk
-from esdc.dbmanager import get_duckdb_connection
+from esdc.dbmanager import get_duckdb_connection, load_duckdb_extension
 from esdc.embedders import MODEL_ID
 
 if TYPE_CHECKING:
@@ -67,6 +69,7 @@ class CorpusNotReadyError(ValueError):
     can tell an expected readiness failure from an unrelated query defect
     (which must keep its ``error`` envelope).
     """
+
 
 # Qwen3-Embedding's documented task instruction for query-side embedding
 # (corpus.query_instruct). Chunks/documents are never prefixed — only
@@ -277,12 +280,13 @@ _DOC_FILTER_REQUIRED = frozenset(
         "doc_number",
     )
 )
-# document_chunks columns: keyword/FTS paths use embed_text and chunk_id;
-# vector paths add the fixed-size embedding column.
-_CHUNK_KEYWORD_REQUIRED = frozenset(
-    ("chunk_id", "doc_id", "section", "chunk_text", "embed_text")
-)
-_CHUNK_VECTOR_REQUIRED = _CHUNK_KEYWORD_REQUIRED | {"embedding"}
+# Exact keyword counts only need body text and the IDs used for a list page.
+_CHUNK_KEYWORD_REQUIRED = frozenset(("chunk_id", "doc_id", "chunk_text"))
+_CHUNK_VECTOR_REQUIRED = _CHUNK_KEYWORD_REQUIRED | {
+    "section",
+    "embed_text",
+    "embedding",
+}
 # `corpus list` projects these documents columns and LEFT JOINs chunks only to
 # count them, so it needs the join key and the counted column -- no
 # embed_text/embedding/section dependency. Deliberately not
@@ -314,6 +318,11 @@ _CHUNK_LIST_REQUIRED = frozenset(("chunk_id", "doc_id"))
 # missing meta table is an actionable readiness failure, not a CatalogException.
 _META_REQUIRED = frozenset(("dim",))
 
+# Successful checks only, scoped to a read-only database revision and the
+# operation's requirements. Stores close after each tool call; the memo must
+# never keep a connection (or its file lock) alive.
+_ready: OrderedDict[tuple[str, str], None] = OrderedDict()
+_ready_lock = threading.Lock()
 
 
 class CorpusStore:
@@ -349,6 +358,7 @@ class CorpusStore:
         self._db_path = Path(db_path)
         self._read_only = read_only
         self._conn: duckdb.DuckDBPyConnection | None = None
+        self._reader_revision: str | None = None
         self._sqlite_path = Path(sqlite_path) if sqlite_path is not None else None
         self._sconn: sqlite3.Connection | None = None
 
@@ -359,35 +369,36 @@ class CorpusStore:
         self._embedder = embedder
 
     def _get_connection(self) -> duckdb.DuckDBPyConnection:
-        """Get or create the DuckDB connection with VSS + FTS extensions loaded."""
+        """Open with VSS; load FTS only for token search or index construction."""
         if self._conn is not None:
             try:
-                self._conn.execute("SELECT 1")
-            except Exception:
+                # Check the native handle without issuing a query in each
+                # vector, keyword and hydration helper.
+                self._conn.query_progress()
+            except duckdb.ConnectionException:
                 logger.info("[Corpus] stale connection detected, reconnecting")
                 with contextlib.suppress(Exception):
                     self._conn.close()
                 self._conn = None
 
         if self._conn is None:
-            if not self._read_only:
+            if self._read_only:
+                self._reader_revision = data_cache.data_revision(self._db_path)
+            else:
                 self._db_path.parent.mkdir(parents=True, exist_ok=True)
             conn = get_duckdb_connection(self._db_path, read_only=self._read_only)
             try:
-                with contextlib.suppress(Exception):
-                    conn.execute("INSTALL fts")
-                conn.execute("LOAD fts")
                 if not self._read_only:
                     # HNSW persistence is a writer-side index setting; a
                     # reader only needs the VSS extension loaded (above) to
                     # open a database containing HNSW indexes.
                     conn.execute("SET hnsw_enable_experimental_persistence = true")
-            except Exception:
+            except BaseException:
                 with contextlib.suppress(Exception):
                     conn.close()
                 raise
             self._conn = conn
-            logger.debug("[Corpus] DuckDB connection established with VSS/FTS")
+            logger.debug("[Corpus] DuckDB connection established with VSS")
         return self._conn
 
     def _open_readonly_sqlite(self) -> sqlite3.Connection:
@@ -409,12 +420,15 @@ class CorpusStore:
         """Get or create the SQLite connection holding the documents table."""
         if self._sconn is not None:
             try:
-                self._sconn.execute("SELECT 1")
-            except Exception:
+                # sqlite3 checks that the handle is open on attribute access.
+                _ = self._sconn.in_transaction
+            except sqlite3.ProgrammingError:
                 with contextlib.suppress(Exception):
                     self._sconn.close()
                 self._sconn = None
         if self._sconn is None:
+            # Keep invalidation and mirror refresh bound to the opened file.
+            self._sqlite_path = self._resolved_sqlite_path()
             if self._read_only:
                 self._sconn = self._open_readonly_sqlite()
                 return self._sconn
@@ -439,6 +453,7 @@ class CorpusStore:
             with contextlib.suppress(sqlite3.OperationalError):
                 self._sconn.execute("ALTER TABLE documents ADD COLUMN ingested_at TEXT")
             self._sconn.commit()
+            data_cache.bump_data_revision(self._sqlite_path)
         return self._sconn
 
     def ensure_tables(self, validate_model: bool = False) -> None:
@@ -456,7 +471,16 @@ class CorpusStore:
         """
         self._require_writable()
         conn = self._get_connection()
+        try:
+            self._ensure_tables(conn, validate_model)
+        finally:
+            # Schema migrations, entity repairs and probe seeding autocommit.
+            # Even a later pin mismatch can leave a committed schema change.
+            data_cache.bump_data_revision(self._db_path)
 
+    def _ensure_tables(
+        self, conn: duckdb.DuckDBPyConnection, validate_model: bool
+    ) -> None:
         # Check if all tables already exist
         row = conn.execute(
             "SELECT COUNT(*) FROM information_schema.tables "
@@ -465,16 +489,14 @@ class CorpusStore:
         ).fetchone()
         tables_exist = row is not None and row[0] == 3
 
+        existing = None
         if tables_exist:
             existing = conn.execute(
                 f"SELECT embedding_model, dim FROM {self.META_TABLE} LIMIT 1"
             ).fetchone()
-            if existing is None:
-                # Tables exist but meta is empty — need embedder probe
-                tables_exist = False
 
-        if tables_exist and not validate_model:
-            model, dim = existing  # type: ignore[misc]
+        if existing is not None and not validate_model:
+            model, dim = existing
             logger.debug("[Corpus] tables exist, dim=%d from corpus_meta", dim)
         else:
             logger.info("[Corpus] detecting embedding dimension from model")
@@ -546,45 +568,25 @@ class CorpusStore:
             f"ALTER TABLE {self.META_TABLE} ADD COLUMN IF NOT EXISTS probe_vec JSON"
         )
 
-        if tables_exist:
-            if validate_model:
-                # Check for model mismatch
-                existing = conn.execute(
-                    f"SELECT embedding_model, dim FROM {self.META_TABLE} LIMIT 1"
-                ).fetchone()
-                if existing is not None and (
-                    existing[0] != model or existing[1] != dim
-                ):
-                    if existing[1] == dim and self._is_legacy_pin(existing[0], model):
-                        self._repin_legacy_model(conn, existing[0], model)
-                    else:
-                        raise ValueError(
-                            f"[Corpus] embedding model changed "
-                            f"(was {existing[0]} dim={existing[1]}, "
-                            f"now {model} dim={dim}). "
-                            f"Existing chunk embeddings are no longer comparable. "
-                            f"Run `esdc corpus reembed` to rebuild them."
-                        )
-        else:
-            # First run — seed corpus_meta
+        if not tables_exist:
+            # A partially initialized corpus may already have a pin.
             existing = conn.execute(
                 f"SELECT embedding_model, dim FROM {self.META_TABLE} LIMIT 1"
             ).fetchone()
-            if existing is None:
-                conn.execute(
-                    f"INSERT INTO {self.META_TABLE} "
-                    "(embedding_model, dim) VALUES (?, ?)",
-                    [model, dim],
-                )
-            elif existing[1] == dim and self._is_legacy_pin(existing[0], model):
-                self._repin_legacy_model(conn, existing[0], model)
-            elif existing[0] != model or existing[1] != dim:
-                raise ValueError(
-                    f"[Corpus] embedding model changed "
-                    f"(was {existing[0]} dim={existing[1]}, now {model} dim={dim}). "
-                    f"Existing chunk embeddings are no longer comparable. "
-                    f"Run `esdc corpus reembed` to rebuild them."
-                )
+        if existing is None:
+            conn.execute(
+                f"INSERT INTO {self.META_TABLE} (embedding_model, dim) VALUES (?, ?)",
+                [model, dim],
+            )
+        elif existing[1] == dim and self._is_legacy_pin(existing[0], model):
+            self._repin_legacy_model(conn, existing[0], model)
+        elif existing[0] != model or existing[1] != dim:
+            raise ValueError(
+                f"[Corpus] embedding model changed "
+                f"(was {existing[0]} dim={existing[1]}, now {model} dim={dim}). "
+                f"Existing chunk embeddings are no longer comparable. "
+                f"Run `esdc corpus reembed` to rebuild them."
+            )
 
         if validate_model:
             # Write paths only: proves this embedder shares a cosine space
@@ -600,6 +602,25 @@ class CorpusStore:
     def _require_writable(self) -> None:
         if self._read_only:
             raise PermissionError("This operation requires read_only=False")
+
+    @contextlib.contextmanager
+    def _write_transaction(self, conn: duckdb.DuckDBPyConnection) -> Iterator[None]:
+        """Invalidate serving reads after the DuckDB transaction commits."""
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            yield
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        data_cache.bump_data_revision(self._db_path)
+
+    @contextlib.contextmanager
+    def _write_truth(self, sconn: sqlite3.Connection) -> Iterator[None]:
+        """Publish a separate revision for readers of the SQLite truth."""
+        with sconn:
+            yield
+        data_cache.bump_data_revision(self._resolved_sqlite_path())
 
     def validate_readiness(self, operation: str = "search") -> None:
         """Validate the DuckDB schema one serving operation will read.
@@ -661,16 +682,33 @@ class CorpusStore:
             )
 
         conn = self._get_connection()
+        # A reader opened before an atomic replacement can only validate its
+        # own catalog. Never share that validation with the replacement.
+        key = None
+        if self._read_only:
+            revision = data_cache.data_revision(self._db_path)
+            if revision == self._reader_revision:
+                key = (revision, operation)
+        if key is not None:
+            with _ready_lock:
+                if key in _ready:
+                    _ready.move_to_end(key)
+                    return
+
+        # One catalog scan for just the tables used by this operation.
+        placeholders = ", ".join("?" for _ in required)
+        rows = conn.execute(
+            "SELECT table_name, column_name FROM information_schema.columns "
+            "WHERE table_catalog = current_database() "
+            "AND table_schema = current_schema() "
+            f"AND table_name IN ({placeholders})",
+            list(required),
+        ).fetchall()
+        present: dict[str, set[str]] = {table: set() for table in required}
+        for table, column in rows:
+            present[table].add(column)
         for table, columns in required.items():
-            present = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT column_name FROM information_schema.columns "
-                    "WHERE table_name = ?",
-                    [table],
-                ).fetchall()
-            }
-            missing = columns - present
+            missing = columns - present[table]
             if missing:
                 raise CorpusNotReadyError(
                     f"Corpus schema is out of date ({table} is missing "
@@ -684,6 +722,11 @@ class CorpusStore:
                     "Corpus embedding metadata is missing. Run "
                     "`esdc corpus reembed` to rebuild it."
                 )
+        if key is not None:
+            with _ready_lock:
+                _ready[key] = None
+                if len(_ready) > 128:
+                    _ready.popitem(last=False)
 
     def _migrate_legacy_entity_columns(self) -> None:
         """Wrap pre-JSON plain-text entity values into JSON arrays.
@@ -783,7 +826,7 @@ class CorpusStore:
 
         set_clause = ", ".join(f"{k} = ?" for k in updates)
         values = [_to_json(v) for v in updates.values()]
-        with sconn:
+        with self._write_truth(sconn):
             sconn.execute(
                 f"UPDATE {self.DOC_TABLE} SET {set_clause} WHERE doc_id = ?",
                 (*values, doc_id),
@@ -852,8 +895,7 @@ class CorpusStore:
         # DuckDB holds derived data only: chunks here, the `documents`
         # mirror via refresh_mirror() at the end of the batch. The SQLite
         # row stays the commit marker, so it is written last.
-        conn.execute("BEGIN TRANSACTION")
-        try:
+        with self._write_transaction(conn):
             conn.execute(
                 f"DELETE FROM {self.CHUNK_TABLE} WHERE doc_id = ?", [doc["doc_id"]]
             )
@@ -880,13 +922,9 @@ class CorpusStore:
                         )
                     ],
                 )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
 
         try:
-            with sconn:
+            with self._write_truth(sconn):
                 sconn.execute(
                     self._DOC_INSERT_SQL_TEMPLATE.format(table=self.DOC_TABLE),
                     values,
@@ -900,6 +938,7 @@ class CorpusStore:
                     f"DELETE FROM {self.CHUNK_TABLE} WHERE doc_id = ?",
                     [doc["doc_id"]],
                 )
+                data_cache.bump_data_revision(self._db_path)
             raise
 
     def delete_document(self, doc_id: str) -> None:
@@ -918,16 +957,11 @@ class CorpusStore:
         """
         self._require_writable()
         conn = self._get_connection()
-        conn.execute("BEGIN TRANSACTION")
-        try:
+        with self._write_transaction(conn):
             conn.execute(f"DELETE FROM {self.CHUNK_TABLE} WHERE doc_id = ?", [doc_id])
             conn.execute(f"DELETE FROM {self.DOC_TABLE} WHERE doc_id = ?", [doc_id])
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
         sconn = self._get_sqlite()
-        with sconn:
+        with self._write_truth(sconn):
             sconn.execute(f"DELETE FROM {self.DOC_TABLE} WHERE doc_id = ?", [doc_id])
 
     def list_documents(self) -> list[dict[str, Any]]:
@@ -1120,16 +1154,11 @@ class CorpusStore:
         sconn = self._get_sqlite()
         counts = self.counts()
 
-        with sconn:
+        with self._write_truth(sconn):
             sconn.execute(f"DELETE FROM {self.DOC_TABLE}")
-        conn.execute("BEGIN TRANSACTION")
-        try:
+        with self._write_transaction(conn):
             conn.execute(f"DELETE FROM {self.CHUNK_TABLE}")
             conn.execute(f"DELETE FROM {self.DOC_TABLE}")
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
 
         return counts
 
@@ -1146,8 +1175,7 @@ class CorpusStore:
             self._embedder.generate_embeddings_batch(embed_texts) if embed_texts else []
         )
 
-        conn.execute("BEGIN TRANSACTION")
-        try:
+        with self._write_transaction(conn):
             conn.execute(f"DELETE FROM {self.CHUNK_TABLE} WHERE doc_id = ?", [doc_id])
             for chunk, embed_text, embedding in zip(
                 chunks, embed_texts, embeddings, strict=True
@@ -1174,12 +1202,8 @@ class CorpusStore:
                 f"UPDATE {self.DOC_TABLE} SET embedding_model = ? WHERE doc_id = ?",
                 [self._embedder.model, doc_id],
             )
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
         sconn = self._get_sqlite()
-        with sconn:
+        with self._write_truth(sconn):
             sconn.execute(
                 f"UPDATE {self.DOC_TABLE} SET embedding_model = ? WHERE doc_id = ?",
                 [self._embedder.model, doc_id],
@@ -1212,7 +1236,7 @@ class CorpusStore:
             [new, old],
         )
         sconn = self._get_sqlite()
-        with sconn:
+        with self._write_truth(sconn):
             sconn.execute(
                 "UPDATE documents SET embedding_model = ? WHERE embedding_model = ?",
                 [new, old],
@@ -1238,8 +1262,7 @@ class CorpusStore:
 
         probe = json.dumps(self._embedder.generate_embedding(PROBE_TEXT))
 
-        conn.execute("BEGIN TRANSACTION")
-        try:
+        with self._write_transaction(conn):
             conn.execute(f"DELETE FROM {self.META_TABLE}")
             conn.execute(
                 f"INSERT INTO {self.META_TABLE} "
@@ -1265,10 +1288,6 @@ class CorpusStore:
                         embedding FLOAT[{dim}]
                     )
                 """)
-            conn.execute("COMMIT")
-        except Exception:
-            conn.execute("ROLLBACK")
-            raise
 
     def rebuild_indexes(self) -> None:
         """Rebuild the HNSW vector index and FTS index on document_chunks.
@@ -1291,6 +1310,7 @@ class CorpusStore:
             logger.error("[Corpus] HNSW index failed | error=%s", e)
 
         try:
+            load_duckdb_extension(conn, "fts")
             conn.execute(
                 f"PRAGMA create_fts_index("
                 f"'{self.CHUNK_TABLE}', 'chunk_id', 'embed_text', overwrite=1)"
@@ -1298,6 +1318,8 @@ class CorpusStore:
             logger.info("[Corpus] FTS index created")
         except Exception as e:
             logger.error("[Corpus] FTS index failed | error=%s", e)
+        finally:
+            data_cache.bump_data_revision(self._db_path)
 
     def refresh_mirror(self) -> MirrorReport:
         """Rebuild the DuckDB derived tables from the SQLite truth.
@@ -1310,7 +1332,13 @@ class CorpusStore:
         self._require_writable()
         from esdc.corpus.mirror import refresh_all
 
-        return refresh_all(self._get_connection(), self._resolved_sqlite_path())
+        conn = self._get_connection()
+        try:
+            return refresh_all(conn, self._resolved_sqlite_path())
+        finally:
+            # Tables are replaced individually. Earlier replacements persist
+            # if publishing a later table or view fails.
+            data_cache.bump_data_revision(self._db_path)
 
     def _resolved_sqlite_path(self) -> Path:
         """Path of the SQLite truth, defaulting to the shared esdc.sqlite."""
@@ -1435,11 +1463,8 @@ class CorpusStore:
     ) -> tuple[str, str, list[Any]]:
         """Build the FTS match expression plus the documents filter clause.
 
-        Load-bearing escape: the FTS match_bm25 macro cannot take a `?`
-        bind parameter, so the query text is the ONLY non-bound value in
-        this module. Doubling single quotes is what keeps it a safe SQL
-        string literal — do not remove, and do not reimplement this
-        anywhere else.
+        This expression is reused in SELECT and WHERE. Escape the query
+        as a SQL string literal in both places; bind filters separately.
         """
         escaped_query = query.replace("'", "''")
         match_expr = (
@@ -1453,6 +1478,7 @@ class CorpusStore:
         self, query: str, limit: int, filters: dict[str, Any] | None
     ) -> list[dict[str, Any]]:
         conn = self._get_connection()
+        load_duckdb_extension(conn, "fts")
         match_expr, filter_clause, filter_params = self._bm25_predicate(query, filters)
 
         sql = f"""
@@ -1511,6 +1537,7 @@ class CorpusStore:
         query: str,
         merged: list[dict[str, Any]],
         rerank: bool | None,
+        cfg: dict[str, Any],
     ) -> list[dict[str, Any]]:
         """Reorder the top of the RRF list with the local cross-encoder.
 
@@ -1518,7 +1545,6 @@ class CorpusStore:
         overrides it (the eval harness compares both modes). Any failure
         keeps RRF order — rerank never breaks search.
         """
-        cfg = Config.get_corpus_config()
         enabled = cfg.get("rerank", False) if rerank is None else rerank
         if not enabled or len(merged) <= 1:
             return merged
@@ -1604,7 +1630,8 @@ class CorpusStore:
         """
         table = self.CHUNK_TABLE if require_chunks else self.DOC_TABLE
         try:
-            n_rows = self._count(table)
+            conn = self._get_connection()
+            row = conn.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone()
         except Exception:
             return {
                 "status": "not_available",
@@ -1612,7 +1639,7 @@ class CorpusStore:
                 "results": [],
                 "count": 0,
             }
-        if n_rows == 0:
+        if row is None:
             return {
                 "status": "not_available",
                 "message": "No documents in corpus yet.",
@@ -1621,7 +1648,9 @@ class CorpusStore:
             }
         return None
 
-    def _embed_query(self, query: str) -> list[float]:
+    def _embed_query(
+        self, query: str, cfg: dict[str, Any] | None = None
+    ) -> list[float]:
         r"""Embed a user QUERY, not a chunk -- callers must not reuse this for chunks.
 
         Qwen3-Embedding is instruction-tuned and asymmetric: its documented
@@ -1640,7 +1669,8 @@ class CorpusStore:
         config predating the key gets — raw queries, today's prior
         behaviour — so an old config never silently changes ranking.
         """
-        cfg = Config.get_corpus_config()
+        if cfg is None:
+            cfg = Config.get_corpus_config()
         if cfg.get("query_instruct", False):
             query = f"Instruct: {_QUERY_INSTRUCT}\nQuery: {query}"
         return self._embedder.generate_embedding(query)
@@ -1665,7 +1695,8 @@ class CorpusStore:
             # Over-retrieve before RRF: a wider pool costs little here and
             # feeds both the fusion and the optional reranker.
             pool = max(limit * 2, 50)
-            query_embedding = self._embed_query(query)
+            cfg = Config.get_corpus_config()
+            query_embedding = self._embed_query(query, cfg)
             vector_results = self._vector_search(query_embedding, pool, filters)
 
             try:
@@ -1677,11 +1708,11 @@ class CorpusStore:
                 keyword_results = []
 
             merged = self._merge_rrf(vector_results, keyword_results)
-            merged = self._maybe_rerank(query, merged, rerank)
+            merged = self._maybe_rerank(query, merged, rerank, cfg)
             # Cap AFTER rerank, BEFORE the limit slice: capping first would
             # keep whichever chunk RRF happened to rank first per document;
             # capping after rerank keeps the best-scoring chunk instead.
-            cap = Config.get_corpus_config().get("max_chunks_per_doc", 0)
+            cap = cfg.get("max_chunks_per_doc", 0)
             merged = self._cap_per_doc(merged, cap)[:limit]
 
             if not merged:
@@ -1756,12 +1787,9 @@ class CorpusStore:
         reported as not_available, other failures as error.
 
         match="keyword" is literal and conjunctive over document body
-        text: BM25 selects candidates, then every query term must also
-        appear in chunk_text of the SAME chunk. That confinement matters
-        because the FTS index is built on embed_text, which prepends the
-        document's type, subject and entity names to EVERY chunk --
-        without it, a term appearing only in a subject line would count
-        as a body mention.
+        text: every query term must appear in chunk_text of the SAME
+        chunk. BM25 on embed_text can miss substring matches and includes
+        the document's metadata, so it cannot establish the exact count.
 
         match="hybrid" (default) keeps that exact count as `count` and
         additionally returns the top semantically-similar documents the
@@ -1797,7 +1825,9 @@ class CorpusStore:
                 snippets = {r["doc_id"]: r["snippet"] for r in semantic_rows}
                 match_used, approximate = "semantic", True
             else:
-                doc_ids, snippets = self._aggregate_keyword(query, filters)
+                doc_ids, snippets = self._aggregate_keyword(
+                    query, filters, snippet_limit=limit if mode == "list" else 0
+                )
                 match_used, approximate = "keyword", False
                 if match == "hybrid":
                     # The tail is what keyword missed. Ask for the overlap
@@ -1911,33 +1941,37 @@ class CorpusStore:
         return [r[0] for r in rows], {}
 
     def _aggregate_keyword(
-        self, query: str, filters: dict[str, Any] | None
+        self, query: str, filters: dict[str, Any] | None, *, snippet_limit: int
     ) -> tuple[list[str], dict[str, str]]:
         """Exhaustive literal, conjunctive, body-text-only doc matching.
 
-        The ILIKE terms are ANDed within a single chunk row, so all terms
-        must co-occur in one passage. GROUP BY doc_id then dedups, which
-        is what makes the count a document count rather than a hit count.
+        Keep '%' and '_' literal in the body. Select at most one matching
+        passage per document, and only fetch text for the requested list page.
         """
+        terms = query.split()
+        if not terms:
+            return [], {}
         conn = self._get_connection()
-        match_expr, filter_clause, filter_params = self._bm25_predicate(query, filters)
-
-        terms = [t for t in query.split() if t]
-        literal_clause = "".join(
-            " AND c.chunk_text ILIKE '%' || ? || '%'" for _ in terms
-        )
-
+        filter_clause, filter_params = self._build_filter_clause(filters, "d")
+        literal_clause = " AND contains(lower(c.chunk_text), lower(?))" * len(terms)
+        snippet = "NULL"
+        params = [*filter_params, *terms]
+        if snippet_limit > 0:
+            snippet = (
+                "CASE WHEN row_number() OVER (ORDER BY c.doc_id) <= ? "
+                "THEN arg_min(c.chunk_text, c.chunk_id) END"
+            )
+            params.insert(0, snippet_limit)
         sql = f"""
-            SELECT c.doc_id,
-                   arg_max(c.chunk_text, {match_expr}) AS snippet
+            SELECT c.doc_id, {snippet} AS snippet
             FROM {self.CHUNK_TABLE} c
             JOIN {self.DOC_TABLE} d ON d.doc_id = c.doc_id
-            WHERE {match_expr} IS NOT NULL{filter_clause}{literal_clause}
+            WHERE 1=1{filter_clause}{literal_clause}
             GROUP BY c.doc_id
             ORDER BY c.doc_id
         """
-        rows = conn.execute(sql, [*filter_params, *terms]).fetchall()
-        return [r[0] for r in rows], {r[0]: r[1] for r in rows}
+        rows = conn.execute(sql, params).fetchall()
+        return [r[0] for r in rows], {r[0]: r[1] for r in rows if r[1] is not None}
 
     def _aggregate_semantic(
         self,
@@ -2038,23 +2072,41 @@ class CorpusStore:
             "values": {str(r[0]): r[1] for r in rows if r[0] is not None},
         }
 
-    def get_document(self, doc_id: str) -> dict[str, Any] | None:
-        """Fetch a single document's full row from the DuckDB mirror.
+    def get_document(
+        self, doc_id: str, *, offset: int = 0, max_chars: int | None = None
+    ) -> dict[str, Any] | None:
+        """Fetch a document from the DuckDB mirror, optionally paging its markdown.
 
-        Serving read: answers a user/agent, so it uses the mirror. See
-        the module docstring's read-path routing rule.
+        ``offset`` is zero-based in Unicode characters. With ``max_chars`` set,
+        DuckDB returns only that page plus ``total_chars`` for the original
+        markdown. The default call retains the full, unmodified row shape.
         """
+        if offset < 0 or (max_chars is not None and max_chars < 0):
+            raise ValueError("offset and max_chars must be nonnegative")
+        columns: tuple[str, ...] = _DOC_COLUMNS
+        projection: list[str] = list(columns)
+        params: list[Any] = []
+        if max_chars is not None or offset:
+            params.append(offset + 1)  # DuckDB substr starts at 1.
+            if max_chars is None:
+                page = "substr(markdown, ?)"
+            else:
+                page = "substr(markdown, ?, ?)"
+                params.append(max_chars)
+                projection.append("coalesce(length(markdown), 0) AS total_chars")
+                columns = (*columns, "total_chars")
+            projection[columns.index("markdown")] = f"{page} AS markdown"
         conn = self._get_connection()
         row = conn.execute(
-            f"SELECT {', '.join(_DOC_COLUMNS)} FROM {self.DOC_TABLE} WHERE doc_id = ?",
-            [doc_id],
+            f"SELECT {', '.join(projection)} FROM {self.DOC_TABLE} WHERE doc_id = ?",
+            [*params, doc_id],
         ).fetchone()
         if row is None:
             return None
         # DuckDB returns plain tuples (no column names attached), unlike
         # sqlite3.Row below -- zip against the shared column tuple to
         # rebuild the dict.
-        doc: dict[str, Any] = dict(zip(_DOC_COLUMNS, row, strict=True))
+        doc: dict[str, Any] = dict(zip(columns, row, strict=True))
         return _parse_json_fields(doc, _DOC_JSON_FIELDS)
 
     def _get_document_by(self, column: str, value: Any) -> dict[str, Any] | None:
@@ -2102,6 +2154,7 @@ class CorpusStore:
         if self._conn:
             self._conn.close()
             self._conn = None
+            self._reader_revision = None
         if self._sconn:
             with contextlib.suppress(Exception):
                 self._sconn.close()

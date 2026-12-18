@@ -25,6 +25,7 @@ from pathlib import Path
 import duckdb
 
 from esdc.console import console
+from esdc.data_cache import bump_data_revision
 from esdc.knowledge.dossier import ensure_dossier_table, generate_pod_dossier
 from esdc.knowledge.extractor import extract_knowledge
 from esdc.knowledge.guideline import load_guideline
@@ -271,6 +272,9 @@ def run_learn(
             logger.debug("[Learn] sqlite_conn is in-memory, skipping mirror refresh")
         else:
             sqlite_path = Path(sqlite_path_str)
+            # Claims and graph edges are served directly from SQLite, even
+            # when the subsequent DuckDB mirror refresh fails.
+            bump_data_revision(sqlite_path)
             # Best-effort: DuckDB is single-writer, so this can lose the
             # write lock to a concurrent corpus command. Everything above is
             # already committed to the SQLite truth, so a refresh failure
@@ -289,13 +293,27 @@ def run_learn(
         with _status(progress, "checkpointing"):
             duck_conn.execute("CHECKPOINT")
 
-        try:
-            from esdc.chat.tools import invalidate_tool_cache, reset_sql_cache
+        if close_duck:
+            try:
+                from esdc.chat.tools import invalidate_tool_cache, reset_sql_cache
 
-            reset_sql_cache()
-            invalidate_tool_cache()
-        except ImportError:
-            pass
+                reset_sql_cache()
+                invalidate_tool_cache()
+            except ImportError:
+                bump_data_revision()
+        else:
+            # An injected DuckDB connection can refer to another file or to
+            # an in-memory database with no shared cache.
+            try:
+                row = duck_conn.execute(
+                    "SELECT path FROM duckdb_databases() "
+                    "WHERE database_name = current_database()"
+                ).fetchone()
+            except duckdb.Error as e:
+                logger.warning("[Learn] could not identify DB for invalidation: %s", e)
+            else:
+                if row and row[0]:
+                    bump_data_revision(row[0])
         return report
     finally:
         if close_sqlite:

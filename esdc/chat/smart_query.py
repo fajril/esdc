@@ -8,10 +8,9 @@ import json
 import logging
 from typing import Any
 
-from langchain_core.tools import tool
-
 from esdc.configs import Config
 from esdc.dbmanager import get_duckdb_connection
+from esdc.query_results import database_tool, fetch_preview
 from esdc.selection import TableName
 from esdc.view_builder import (
     QUERY_TYPE_DETAIL,
@@ -138,7 +137,9 @@ def _format_summary(
                 row,
                 {"project_class", "project_stage", "report_year", "uncert_level"},
             )
-            lines.append(f"  {pc}: {detail}")
+            group = [row.get("report_year"), pc, row.get("project_stage")]
+            label = " / ".join(str(part) for part in group if part is not None)
+            lines.append(f"  {label}: {detail}")
     elif len(results) == 1 and "report_year" not in columns:
         # Single aggregate result
         lines.append(f"  {_fmt_row(results[0], {'report_year', 'uncert_level'})}")
@@ -151,7 +152,7 @@ def _format_summary(
     return "\n".join(lines)
 
 
-@tool("Simple Data Query")
+@database_tool("Simple Data Query")
 def simple_data_query(
     query_type: str,
     entity_level: str,
@@ -218,6 +219,7 @@ def simple_data_query(
         years = [report_year]
 
     table = ENTITY_LEVEL_TABLE[entity_level]
+    uncertainty = uncertainty.strip().upper()
 
     result = build_smart_query(
         query_type=query_type,
@@ -230,7 +232,7 @@ def simple_data_query(
     sql = result["sql"]
     params = result["params"]
 
-    db_path = Config.get_db_file()
+    db_path = Config.get_chat_db_path()
     if not db_path.exists():
         return json.dumps(
             {"error": "Database not found. Run 'esdc fetch --save' first."}
@@ -239,11 +241,15 @@ def simple_data_query(
     conn = None
     try:
         conn = get_duckdb_connection(db_path, read_only=True)
-        rows = conn.execute(sql, params).fetchall()
+        rows, total = fetch_preview(conn.execute(sql, params))
         columns = [desc[0] for desc in conn.description] if conn.description else []
 
         # Convert to list of dicts
         results = [dict(zip(columns, row, strict=False)) for row in rows]
+        # A scalar SUM over an empty selection still returns one all-NULL row.
+        if len(results) == 1 and all(v is None for v in results[0].values()):
+            results = []
+            total = 0
 
         # Derive actual report year(s)
         actual_year: int | list[int] | None = None
@@ -264,20 +270,22 @@ def simple_data_query(
             columns=columns,
         )
 
-        return json.dumps(
-            {
-                "query_type": query_type,
-                "entity": entity_name or "Nasional",
-                "entity_level": entity_level,
-                "uncertainty": _resolve_uncertainty_label(query_type, uncertainty),
-                "report_year": actual_year,
-                "sql": sql,
-                "params": [str(p) for p in params],
-                "results": results,
-                "summary": summary,
-            },
-            default=str,
-        )
+        payload: dict[str, Any] = {
+            "query_type": query_type,
+            "table": result["table"],
+            "entity": entity_name or "Nasional",
+            "entity_level": entity_level,
+            "uncertainty": _resolve_uncertainty_label(query_type, uncertainty),
+            "report_year": actual_year,
+            "sql": sql,
+            "params": [str(p) for p in params],
+            "results": results,
+            "summary": summary,
+        }
+        if total > len(results):
+            payload.update(total=total, returned=len(results), truncated=True)
+            payload["summary"] += f"\n... ({total - len(results)} more rows not shown)"
+        return json.dumps(payload, default=str)
     except Exception:
         logger.exception("Error executing simple_data_query")
         return json.dumps({"error": "Failed to execute query"})

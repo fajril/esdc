@@ -2,7 +2,6 @@
 
 # Standard library
 import json
-import logging
 
 # Tool name mappings with user-friendly display info
 TOOL_DISPLAY_INFO = {
@@ -59,9 +58,6 @@ def get_tool_display_info(tool_name: str) -> dict:
     )
 
 
-logger = logging.getLogger("esdc.server.tool_display")
-
-
 def generate_dynamic_description(tool_name: str, tool_args: dict) -> str:
     """Generate dynamic description based on tool and args.
 
@@ -77,9 +73,6 @@ def generate_dynamic_description(tool_name: str, tool_args: dict) -> str:
     # Custom logic for specific tools
     if tool_name == "execute_sql":
         query = tool_args.get("query", "").strip()
-
-        # Log full SQL query to file
-        logger.info(f"SQL Query executed: {query}")
 
         # Extract table name from query
         table_keywords = ["FROM", "JOIN", "INTO"]
@@ -112,10 +105,6 @@ def generate_dynamic_description(tool_name: str, tool_args: dict) -> str:
             else:
                 return f"Mencari masalah terkait {keywords}"
         return display_info["description"]
-
-    # Log tool args for other tools
-    if tool_args:
-        logger.info(f"Tool {tool_name} called with args: {tool_args}")
 
     return display_info["description"]
 

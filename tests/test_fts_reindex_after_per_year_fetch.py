@@ -1,10 +1,10 @@
-"""Tests for --no-reindex escape hatch, FTS zero-row fallback, and FTS index quality.
+"""Tests for --no-reindex escape hatch, substring SQL, and FTS index quality.
 
 These tests verify that:
 - The fetch command accepts --no-reindex (escape hatch for auto-reindex)
 - load_esdc_data defaults to reindex=True
 - reindex_fts is called/not called depending on flag
-- FTS query returning 0 rows falls back to original ILIKE query
+- Explicit ILIKE queries preserve the original SQL with or without an FTS index
 - FTS omits stemmer/stopwords (DuckDB bug: empty strings cause Catalog Error)
 """
 
@@ -201,20 +201,18 @@ class TestReindexFtsUnit:
         mock_cursor.execute.assert_any_call("CHECKPOINT")
 
 
-class TestFTSZeroRowFallback:
-    """Test that FTS query returning 0 rows falls back to original ILIKE query."""
+class TestFTSSubstringSearch:
+    """A stale or partial FTS index must never narrow an exact SQL predicate."""
 
-    def test_rewrite_with_fts_and_fallback_on_zero_rows(self, tmp_path, monkeypatch):
-        """If FTS-rewritten query returns 0 rows, fallback to original ILIKE query."""
+    def test_substring_search_preserves_year_filter(self):
+        """The full SQL predicate is evaluated directly."""
         from esdc.chat.tools import _rewrite_with_fts
 
         original = (
             "SELECT project_name FROM project_resources "
             "WHERE field_name ILIKE '%Duri%' AND report_year = 2025"
         )
-        rewritten = _rewrite_with_fts(original)
-        assert "match_bm25" in rewritten
-        assert "field_name ILIKE '%Duri%'" in rewritten
+        assert _rewrite_with_fts(original) == original
 
 
 class TestFTSIndexNoStopwordsNoStemmer:

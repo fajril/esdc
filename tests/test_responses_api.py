@@ -570,8 +570,8 @@ class TestSSEFormat:
         # Must start with "event: <type>\n"
         assert sse_string.startswith(f"event: {event['type']}\n")
 
-        # Must contain "data: <json>\n"
-        assert f"data: {json.dumps(event)}\n" in sse_string
+        # Compact JSON reduces the wire cost of each delta.
+        assert f"data: {json.dumps(event, separators=(',', ':'))}\n" in sse_string
 
         # Must end with double newline
         assert sse_string.endswith("\n\n")
