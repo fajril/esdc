@@ -3821,6 +3821,77 @@ def commit(
     _print_corpus_report(report)
 
 
+@app.command(name="skills")
+def show_skills() -> None:
+    """Print the installed chat procedures and their tool requirements as JSON."""
+    from esdc.chat.skills import skill_catalog
+
+    typer.echo(json.dumps(skill_catalog(), ensure_ascii=False, indent=2))
+
+
+@corpus_app.command(name="index")
+def corpus_index(
+    apply: Annotated[
+        bool,
+        typer.Option("--apply", help="Write missing or outdated document locations."),
+    ] = False,
+    limit: Annotated[
+        int | None, typer.Option("--limit", min=1, help="Bound the batch size.")
+    ] = None,
+    chunks: Annotated[
+        bool,
+        typer.Option("--chunks", help="Map existing DuckDB chunks to locations."),
+    ] = False,
+) -> None:
+    """Preview or build document locations from stored Markdown, without a model."""
+    import duckdb
+
+    from esdc.corpus.navigation import backfill_document_index
+    from esdc.corpus.store import CorpusStore
+    from esdc.pod_registry.store import (
+        get_sqlite_readonly_connection,
+        get_sqlite_writer_connection,
+    )
+
+    path = get_esdc_sqlite_path()
+    try:
+        if not path.is_file():
+            raise FileNotFoundError("No SQLite source. Commit documents first.")
+        if chunks:
+            if limit is not None:
+                raise ValueError("--chunks requires a complete pass; omit --limit.")
+            database = Config.get_db_file()
+            if not database.is_file():
+                raise FileNotFoundError("Missing DuckDB corpus. Build chunks first.")
+            with closing(
+                CorpusStore(db_path=database, sqlite_path=path, read_only=not apply)
+            ) as store:
+                spans = store.backfill_chunk_spans(dry_run=not apply)
+            typer.echo(json.dumps({"dry_run": not apply, **spans}, sort_keys=True))
+            if spans["unmapped"]:
+                raise typer.Exit(1)
+            return
+        conn = (
+            get_sqlite_writer_connection(path)
+            if apply
+            else get_sqlite_readonly_connection(path)
+        )
+        if conn is None:
+            raise FileNotFoundError("SQLite source unavailable.")
+        with closing(conn):
+            report = backfill_document_index(conn, dry_run=not apply, limit=limit)
+        if report["indexed"]:
+            bump_data_revision(path)
+        typer.echo(json.dumps(report, ensure_ascii=False, sort_keys=True))
+        if report["failed"]:
+            raise typer.Exit(1)
+    except typer.Exit:
+        raise
+    except (duckdb.Error, sqlite3.Error, OSError, RuntimeError, ValueError) as exc:
+        typer.echo(f"Document indexing failed: {exc}", err=True)
+        raise typer.Exit(1) from None
+
+
 @corpus_app.command()
 def learn(
     force: Annotated[
@@ -3833,7 +3904,9 @@ def learn(
     ] = False,
     limit: Annotated[
         int | None,
-        typer.Option("--limit", help="Process at most N documents (smoke runs)."),
+        typer.Option(
+            "--limit", min=1, help="Stage at most N documents without publishing."
+        ),
     ] = None,
     init_guideline: Annotated[
         bool,
@@ -3845,6 +3918,8 @@ def learn(
     ] = False,
 ) -> None:
     """Reconstruct the knowledge graph from the committed corpus (eager)."""
+    import duckdb
+
     from esdc.knowledge import learn as learn_mod
 
     if init_guideline:
@@ -3861,7 +3936,7 @@ def learn(
 
     try:
         report = learn_mod.run_learn(force=force, dry_run=dry_run, limit=limit)
-    except (ValueError, FileNotFoundError) as e:
+    except (duckdb.Error, OSError, RuntimeError, ValueError, sqlite3.Error) as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
 
@@ -3873,7 +3948,7 @@ def learn(
         )
         return
 
-    rich.print("[bold]Corpus learn complete[/bold]")
+    rich.print("[bold]Corpus learn results[/bold]")
     rich.print(
         f"  Documents: {report.docs_processed} processed, "
         f"{report.docs_skipped} skipped, {report.docs_failed} failed "
@@ -3885,6 +3960,7 @@ def learn(
     )
     rich.print(
         f"  Claims: {report.claims_written} "
+        f"| rejected: {report.claims_rejected} "
         f"| unresolved mentions: {report.unresolved_mentions}"
     )
     rich.print(
@@ -3901,6 +3977,16 @@ def learn(
             f"[red]  {report.docs_failed} document(s) failed — "
             f"rerun 'esdc corpus learn' to retry.[/red]"
         )
+    if report.docs_failed or limit is not None:
+        typer.echo("No new generation published. Resume with 'esdc corpus learn'.")
+    if report.projection_error:
+        typer.echo(
+            f"DuckDB projection failed: {report.projection_error}. "
+            "Run 'esdc corpus sync' to retry publication.",
+            err=True,
+        )
+    if report.docs_failed or report.projection_error:
+        raise typer.Exit(1)
 
 
 @corpus_app.command()
@@ -3944,6 +4030,8 @@ def proposals() -> None:
 @corpus_app.command(name="sync")
 def corpus_sync() -> None:
     """Rebuild DuckDB projections from the existing SQLite source."""
+    import duckdb
+
     from esdc.configs import Config
     from esdc.corpus.mirror import refresh_all
     from esdc.dbmanager import get_duckdb_connection
@@ -3951,21 +4039,70 @@ def corpus_sync() -> None:
 
     database_path = Config.get_db_file()
     database_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = get_duckdb_connection(
-        database_path,
-        read_only=False,
-        allow_install=False,
-    )
     try:
-        report = refresh_all(conn, get_esdc_sqlite_path())
+        with closing(
+            get_duckdb_connection(database_path, read_only=False, allow_install=False)
+        ) as conn:
+            report = refresh_all(conn, get_esdc_sqlite_path())
         typer.echo(f"documents mirrored: {report.documents}")
         if report.orphan_chunks:
             typer.echo(f"orphan chunks removed: {report.orphan_chunks}")
         for table, n in sorted(report.registry.items()):
             typer.echo(f"  {table}: {n}")
         typer.echo(f"views: {', '.join(report.views)}")
+    except (duckdb.Error, RuntimeError, ValueError, sqlite3.Error) as exc:
+        typer.echo(f"Corpus sync failed: {exc}", err=True)
+        raise typer.Exit(1) from None
     finally:
-        conn.close()
+        bump_data_revision(database_path)
+
+
+@corpus_app.command(name="restore-knowledge")
+def restore_knowledge(
+    apply: Annotated[
+        bool,
+        typer.Option("--apply", help="Restore learned facts and discard pending work."),
+    ] = False,
+) -> None:
+    """Preview recovery of the previous learned facts for unchanged sources."""
+    from esdc.knowledge.generation import (
+        restorable_generation,
+        restore_previous_generation,
+    )
+    from esdc.pod_registry.store import (
+        get_sqlite_readonly_connection,
+        get_sqlite_writer_connection,
+    )
+
+    path = get_esdc_sqlite_path()
+    try:
+        reader = get_sqlite_readonly_connection(path)
+        if reader is None:
+            raise ValueError("Missing SQLite source.")
+        with closing(reader):
+            reader.execute("BEGIN")
+            previous = restorable_generation(reader)
+            if previous is None:
+                raise ValueError("No earlier generation matches the current inputs.")
+        if not apply:
+            typer.echo(
+                "Previous knowledge available. --apply will replace learned facts "
+                "and discard pending extractions. Registry and documents are preserved."
+            )
+            return
+        with closing(get_sqlite_writer_connection(path)) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            checked = restorable_generation(conn)
+            if checked is None or checked[0] != previous[0]:
+                raise RuntimeError("Generation changed during recovery. Retry preview.")
+            if not restore_previous_generation(conn):
+                raise RuntimeError("Source changed during recovery.")
+    except (OSError, RuntimeError, ValueError, sqlite3.Error) as exc:
+        typer.echo(f"Recovery refused: {exc}", err=True)
+        raise typer.Exit(1) from None
+    bump_data_revision(path)
+    typer.echo("Previous knowledge restored in SQLite. Refreshing DuckDB.")
+    corpus_sync()
 
 
 @corpus_app.command(name="status")
@@ -4436,6 +4573,12 @@ def corpus_eval(
         bool,
         typer.Option("--refresh", help="Incrementally sync query set to corpus."),
     ] = False,
+    locked_sha256: Annotated[
+        str | None, typer.Option("--locked-sha256", help="Verify a pinned JSONL set.")
+    ] = None,
+    split: Annotated[
+        str | None, typer.Option("--split", help="Locked partition: test or dev.")
+    ] = None,
     margin: Annotated[
         float, typer.Option("--margin", help="CI half-width for auto sample size.")
     ] = 0.05,
@@ -4471,7 +4614,30 @@ def corpus_eval(
     from esdc.corpus.store import CorpusStore
 
     path = queries or Config.get_corpus_queries_path()
-    k_values = tuple(int(k.strip()) for k in ks.split(",") if k.strip())
+    try:
+        k_values = tuple(dict.fromkeys(int(k.strip()) for k in ks.split(",")))
+        if min(k_values) < 1:
+            raise ValueError
+    except ValueError as exc:
+        raise typer.BadParameter(
+            "Expected positive integers.", param_hint="--k"
+        ) from exc
+    if split is not None and (not locked_sha256 or split not in {"test", "dev"}):
+        raise typer.BadParameter("--split requires --locked-sha256 and test or dev.")
+    if locked_sha256 is not None and (init or refresh):
+        raise typer.BadParameter("Locked cases cannot be generated or refreshed.")
+    existing, meta = [], None
+    if path.is_file() and locked_sha256 is None:
+        try:
+            existing, meta = read_query_file(path)
+        except (OSError, TypeError, ValueError) as exc:
+            typer.echo(f"Invalid query set: {exc}", err=True)
+            raise typer.Exit(1) from exc
+        if any(
+            isinstance(row, dict) and "families" in row and "split" in row
+            for row in existing
+        ):
+            raise typer.BadParameter("Locked cases require --locked-sha256.")
 
     def _llm_call():
         cfg = Config.get_provider_config()
@@ -4530,7 +4696,7 @@ def corpus_eval(
                 write_query_file(path, rows, meta)
                 rich.print(f"Generated {len(rows)} queries → {path}")
             else:  # --refresh
-                all_old, old_meta = read_query_file(path)
+                all_old, old_meta = existing, meta
                 # reconcile keys on expected[0], which is meaningless for a
                 # multi-document row and destructive for a negative one
                 # (expected == []). Only lookup rows go through it.
@@ -4581,13 +4747,13 @@ def corpus_eval(
                 )
         finally:
             store.close()
-    else:
+    elif locked_sha256 is None:
         if not path.exists():
             typer.echo(
                 f"No query set at {path}. Run: esdc corpus eval --init", err=True
             )
             raise typer.Exit(1)
-        _rows, meta = read_query_file(path)
+        _rows = existing
         if meta is None:
             rich.print(
                 "[yellow]Legacy query file (no fingerprint); scoring as-is.[/yellow]"
@@ -4620,21 +4786,40 @@ def corpus_eval(
                 )
                 raise typer.Exit(1)
 
-    report = evaluate_mod.run_eval(path, ks=k_values, rerank=rerank)
+    try:
+        report = evaluate_mod.run_eval(
+            path,
+            ks=k_values,
+            rerank=rerank,
+            locked_sha256=locked_sha256,
+            split=split or "test",
+        )
+    except (KeyError, OSError, TypeError, ValueError) as exc:
+        typer.echo(f"Invalid query set: {exc}", err=True)
+        raise typer.Exit(1) from exc
     rich.print(f"Queries scored: {report.n_queries}")
+    rich.print(
+        f"Attempted: {report.n_attempted} | positive: {report.n_positive} "
+        f"| failures: {len(report.failures)}"
+    )
     for cls in sorted(report.by_class):
         cr = report.by_class[cls]
-        rich.print(f"\n[bold]{cls}[/bold] (n={cr.n_queries})")
+        typer.echo(f"\n{cls} (n={cr.n_queries}, positive={cr.n_positive})")
         for k in k_values:
             if k in cr.pass_at:
                 rich.print(f"  Pass@{k}:   {cr.pass_at[k] * 100:.1f}%")
             if k in cr.recall_at:
                 rich.print(f"  Recall@{k}: {cr.recall_at[k] * 100:.1f}%")
+            if k in cr.complete_at:
+                rich.print(
+                    f"  Complete@{k}: {cr.complete_at[k] * 100:.1f}% "
+                    f"({cr.matched_sources[k]}/{cr.n_sources} sources)"
+                )
         if cr.abstention is not None:
             rich.print(f"  Abstention: {cr.abstention * 100:.1f}%")
         elif cls == "negative":
-            rich.print("  Abstention: not scored (needs --rerank)")
-    if report.by_class:
+            rich.print("  Abstention: requires final answers, even with --rerank.")
+    if report.by_class and report.pass_at:
         # Blended across classes of unequal difficulty — kept for
         # continuity, dimmed so nobody quotes it across set versions.
         blended = report.pass_at.get(k_values[0], 0.0) * 100
@@ -4642,12 +4827,14 @@ def corpus_eval(
             f"\n[dim]All classes blended (not comparable across query-set "
             f"versions): Pass@{k_values[0]} {blended:.1f}%[/dim]"
         )
-    else:
+    elif not report.by_class:
         for k in k_values:
             rich.print(f"  Pass@{k}: {report.pass_at.get(k, 0.0) * 100:.1f}%")
     rich.print(f"  Mean latency: {report.mean_latency_ms:.0f} ms")
+    if report.p50_ms is not None and report.p95_ms is not None:
+        rich.print(f"  p50: {report.p50_ms:.1f} ms | p95: {report.p95_ms:.1f} ms")
     for f in report.failures:
-        rich.print(f"[yellow]  skipped: {f}[/yellow]")
+        typer.echo(f"  skipped: {f}")
     if not report.n_queries:
         raise typer.Exit(code=1)
 
