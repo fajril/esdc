@@ -37,7 +37,7 @@ EXTRACTION = {
             "subject_type": "pod",
             "predicate": "delay_cause",
             "value": "rig availability",
-            "evidence": "q",
+            "evidence": "Discussed drilling delay.",
         }
     ],
     "unknown_types": [],

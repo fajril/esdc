@@ -1,5 +1,10 @@
 name: resource_sql
 version: 1
+role: primary
+required_evidence: [records]
+optional_tools: [execute_sql, simple_data_query, get_schema, get_resources_columns, get_timeseries_columns, resolve_uncertainty_level, entity_resolver]
+domain_dependencies: [resources]
+token_budget: 512
 description: "Safe SQL workflow for resource and reserve tables."
 query_types:
   - SIMPLE_FACTUAL

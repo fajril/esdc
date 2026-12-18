@@ -61,6 +61,13 @@ def _omit_arguments(item: dict[str, Any]) -> None:
 
 def _shorten_parts(item: dict[str, Any], field: str) -> None:
     parts = item.get(field, [])
+    if field == "output" and item.get("sources"):
+        # The full item was already delivered. A sliced JSON string would
+        # leave an invalid document page with a cursor for unseen text.
+        item["output"] = []
+        item["output_omitted"] = True
+        item.pop("cursor", None)
+        return
     if isinstance(parts, str):
         item[field] = _truncate(parts, _SLIM_TEXT_CHARS)
     elif isinstance(parts, list):
@@ -155,6 +162,22 @@ def _shorten_snapshot(event: dict[str, Any], budget: int) -> dict[str, Any]:
         part = snapshot.get("part", snapshot)
         if "text" in part:
             part["text"] = _truncate(part["text"], _SLIM_TEXT_CHARS)
+    if len(encode_json(snapshot)) > budget:
+        # Tool items already carry the complete locations. Keep whole
+        # annotations when an answer repeats many earlier citations.
+        item = snapshot.get("item", {})
+        for part in [snapshot.get("part", {}), *item.get("content", [])]:
+            if not isinstance(part, dict) or not part.get("annotations"):
+                continue
+            refs = part["annotations"]
+            part["annotations"] = []
+            part["annotations_truncated"] = True
+            remaining = budget - len(encode_json(snapshot))
+            for ref in refs:
+                remaining -= len(encode_json(ref)) + 1
+                if remaining < 0:
+                    break
+                part["annotations"].append(ref)
     return snapshot
 
 

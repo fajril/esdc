@@ -11,8 +11,12 @@ from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, ToolMes
 from langchain_core.messages.tool import ToolCall
 
 from esdc.chat.context_manager import AgentState
+from esdc.chat.evidence import access_scope, sql_source
+from esdc.chat.query_classifier import NAVIGATION_TOOLS
 from esdc.chat.tool_output import tool_result
-from esdc.chat.tool_registry import canonical_tool_name
+from esdc.chat.tool_registry import canonical_tool_name, display_tool_name
+from esdc.configs import Config
+from esdc.data_cache import data_revision
 from esdc.metrics import observe, resource_slot
 
 MAX_TOOL_CALLS = 50
@@ -109,6 +113,20 @@ async def _run_tool(call: ToolCall, tool: Any) -> ToolMessage:
         args = call["args"]
         if isinstance(args, str):
             args = json.loads(args)
+        canonical = canonical_tool_name(name)
+        revision = None
+        if (
+            canonical
+            in {
+                "execute_sql",
+                "simple_data_query",
+                "aggregate_documents",
+                "strategic_analysis_data",
+            }
+            and isinstance(args, dict)
+            and not args.get("db_path")
+        ):
+            revision = await asyncio.to_thread(_chat_revision)
         async with resource_slot("tool"):
             start = time.perf_counter()
             observe("tool_execution_count")
@@ -116,9 +134,31 @@ async def _run_tool(call: ToolCall, tool: Any) -> ToolMessage:
                 result = await tool.ainvoke(args)
             finally:
                 observe("tool_execution_ms", (time.perf_counter() - start) * 1000)
-        return tool_result(name, call_id, result)
+        message = tool_result(name, call_id, result)
+        if (
+            canonical == "execute_sql"
+            and message.status == "success"
+            and not message.response_metadata.get("inconclusive")
+            and not message.response_metadata.get("sources")
+            and isinstance(args, dict)
+            and isinstance(query := args.get("query"), str)
+        ):
+            message.response_metadata["sources"] = [
+                await asyncio.to_thread(sql_source, query.strip())
+            ]
+        sources = message.response_metadata.get("sources")
+        if sources and revision and revision == await asyncio.to_thread(_chat_revision):
+            for ref in sources:
+                ref.setdefault("revision", revision)
+        return message
     except Exception as exc:
         return tool_result(name, call_id, f"Error: {exc}", error=True)
+
+
+def _chat_revision() -> str | None:
+    """Never resolve a model-provided path when sampling provenance."""
+    path = Config.get_chat_db_path()
+    return data_revision(path) if path.is_file() else None
 
 
 async def dispatch(
@@ -130,6 +170,9 @@ async def dispatch(
     """Produce one ordered result per internal ID, including rejected calls."""
     calls = cast(AIMessage, state["messages"][-1]).tool_calls
     allowed = set(state["allowed_tools"])
+    documents = set(state.get("candidate_ids", []))
+    if selected := getattr(state.get("routing_decision"), "doc_id", None):
+        documents.add(selected)
     attempts = state["tool_call_count"]
     accepted = min(MAX_TOOL_CALLS - attempts, len(calls))
     signatures = dict(state.get("tool_signature_counts", {}))
@@ -143,7 +186,9 @@ async def dispatch(
     # model reply. Blocked, failed, and external attempts consume a slot.
     for i, call in enumerate(calls):
         name, call_id = call["name"], cast(str, call["id"])
-        target = name if name in tools else canonical_tool_name(name)
+        target = name if name in tools else display_tool_name(name)
+        if target not in tools:
+            target = canonical_tool_name(name)
         if i >= accepted:
             reason = LIMIT_MESSAGE
         elif name in external and name in allowed:
@@ -152,6 +197,16 @@ async def dispatch(
             continue
         elif target not in tools or target not in allowed:
             reason = f"Error: Tool '{name}' is not available for this query type."
+        elif (
+            canonical_tool_name(target) in NAVIGATION_TOOLS
+            and "candidate_ids" in state
+            and (
+                not isinstance(call["args"], dict)
+                or not isinstance(call["args"].get("doc_id"), str)
+                or call["args"]["doc_id"] not in documents
+            )
+        ):
+            reason = "Error: Select a document returned by this search first."
         else:
             signature = _tool_call_signature(target, call["args"])
             previous = signatures.get(signature, 0)
@@ -169,7 +224,21 @@ async def dispatch(
 
     async def run(index: int, tool: Any) -> None:
         async with slots:
-            results[index] = await _run_tool(calls[index], tool)
+            token = access_scope.set(state.get("access_scope", access_scope.get()))
+            try:
+                call = calls[index]
+                year = getattr(state.get("routing_decision"), "report_year", None)
+                if (
+                    year is not None
+                    and canonical_tool_name(call["name"]) == "strategic_analysis_data"
+                    and isinstance(call["args"], dict)
+                    and call["args"].get("report_year") is None
+                ):
+                    call = call.copy()
+                    call["args"] = {**call["args"], "report_year": year}
+                results[index] = await _run_tool(call, tool)
+            finally:
+                access_scope.reset(token)
 
     # Read batches never cross a command, a shared mutable tool or an unknown
     # custom tool. Fill result slots by call index, regardless of finish order.

@@ -20,8 +20,9 @@ from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.widgets import TextArea
 
+from esdc.chat.evidence import citation_label, unique_sources
 from esdc.chat.media import extract_image_urls
-from esdc.chat.tool_registry import canonical_tool_name
+from esdc.chat.tool_registry import canonical_tool_name, display_tool_name
 from esdc.chat.widgets import (  # noqa: F401 (re-exported for tests/back-compat)
     ChatInput,
     ChatMessage,
@@ -86,9 +87,12 @@ def chat_logging() -> Iterator[None]:
 MAX_QUERY_HISTORY = 5
 TOOLS_LIST = ["execute_sql", "get_schema", "list_tables"]
 
-# Accept provider identifiers and display names from older histories.
-_SQL_EXECUTOR_NAMES = {"SQL Executor", "execute_sql"}
-_DATA_TOOL_NAMES = _SQL_EXECUTOR_NAMES | {"Simple Data Query", "simple_data_query"}
+_DOCUMENT_READERS = {
+    "read_document",
+    "read_document_pages",
+    "read_document_section",
+    "search_within_document",
+}
 
 
 class ESDCChatApp(App):
@@ -467,7 +471,7 @@ class ESDCChatApp(App):
             self._title_generated = True
             asyncio.create_task(self._generate_and_set_title(user_input, self._llm))
 
-        logger.info(f"User input submitted: {user_input[:50]}...")
+        logger.info("User input submitted: %d characters", len(user_input))
         self.display_message("user", user_input)
 
         # Clear the input and reset height
@@ -508,7 +512,7 @@ class ESDCChatApp(App):
     async def _stream_in_background(self, user_input: str) -> None:
         """Run agent streaming in background, post events to queue."""
         logger.info("=" * 60)
-        logger.info("🚀 QUERY START: user_input='%s'", user_input[:80])
+        logger.info("🚀 QUERY START")
         logger.info("=" * 60)
 
         try:
@@ -605,9 +609,22 @@ class ESDCChatApp(App):
                 self._accumulated_content = content
                 if self._streaming_message:
                     self._render_dirty = True
+            # Keep display labels out of conversation history and token counts.
+            labels = [
+                label
+                for label in chunk.get("citations", [])
+                if label not in self._accumulated_content
+            ]
+            if labels and self._streaming_message:
+                self._accumulated_content += "\n\nDokumen yang dibaca: " + " ".join(
+                    f"`{label}`" for label in labels[:12]
+                )
+                if len(labels) > 12:
+                    self._accumulated_content += f" (+{len(labels) - 12})"
+                self._render_dirty = True
 
         elif chunk_type == "tool_call":
-            tool_name = canonical_tool_name(chunk.get("tool", ""))
+            tool_name = display_tool_name(chunk.get("tool", ""))
             tool_args = chunk.get("args", {})
 
             sql_query = ""
@@ -635,7 +652,7 @@ class ESDCChatApp(App):
 
         elif chunk_type == "tool_result":
             result = chunk.get("result", "")
-            tool_name = canonical_tool_name(chunk.get("tool", ""))
+            tool_name = display_tool_name(chunk.get("tool", ""))
 
             logger.info(
                 "[TOOL] TOOL_RESULT: tool=%s, result_len=%d",
@@ -651,7 +668,7 @@ class ESDCChatApp(App):
             self._set_status("⏳ thinking…")
 
             sql = chunk.get("sql", "")
-            if tool_name in _DATA_TOOL_NAMES:
+            if canonical_tool_name(tool_name) in {"execute_sql", "simple_data_query"}:
                 extracted_sql = sql
                 if not extracted_sql and result:
                     try:
@@ -769,6 +786,7 @@ class ESDCChatApp(App):
 
         tracked_messages: list[Any] = [HumanMessage(content=user_input)]
         pending_sql: dict[str, str] = {}
+        citations: dict[str, None] = {}
 
         async for event in event_streamer.astream_agent_events(
             self._agent, [HumanMessage(content=user_input)], config=config
@@ -792,7 +810,8 @@ class ESDCChatApp(App):
                 tool_calls = getattr(ai_message, "tool_calls", None) or []
                 for tc in tool_calls:
                     args = tc.get("args", {}) or {}
-                    if tc.get("name") in _SQL_EXECUTOR_NAMES and isinstance(args, dict):
+                    tool = canonical_tool_name(tc.get("name", ""))
+                    if tool == "execute_sql" and isinstance(args, dict):
                         pending_sql[tc.get("id") or ""] = args.get("query", "")
                     yield {
                         "type": "tool_call",
@@ -802,7 +821,11 @@ class ESDCChatApp(App):
                 if not tool_calls:
                     content = str(ai_message.content or "")
                     if content:
-                        yield {"type": "message", "content": content}
+                        yield {
+                            "type": "message",
+                            "content": content,
+                            **({"citations": list(citations)} if citations else {}),
+                        }
                 yield {
                     "type": "messages_state",
                     "messages": list(tracked_messages),
@@ -812,13 +835,30 @@ class ESDCChatApp(App):
             elif etype == "tool_result":
                 tool_call_id = event.get("tool_call_id") or ""
                 result = str(event.get("result", ""))
+                refs = event.get("model_sources", event.get("sources", []))
+                if (
+                    canonical_tool_name(event.get("tool_name", "")) in _DOCUMENT_READERS
+                    and event.get("status", "success") == "success"
+                    and event.get("evidence_status", "success")
+                    in {"ok", "success", "partial"}
+                ):
+                    for ref in unique_sources(refs):
+                        if ref.get("doc_id") and ref.get("quote_sha256"):
+                            citations[citation_label(ref)] = None
                 tracked_messages.append(
-                    ToolMessage(content=result, tool_call_id=tool_call_id)
+                    ToolMessage(
+                        content=event.get("model_result", result),
+                        name=event.get("tool_name"),
+                        tool_call_id=tool_call_id,
+                        status=event.get("status", "success"),
+                        response_metadata={"sources": refs},
+                    )
                 )
                 yield {
                     "type": "tool_result",
                     "tool": event.get("tool_name", ""),
                     "result": result,
+                    **({"sources": event["sources"]} if event.get("sources") else {}),
                     "sql": pending_sql.pop(tool_call_id, ""),
                 }
 

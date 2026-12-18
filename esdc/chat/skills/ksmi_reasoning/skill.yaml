@@ -1,5 +1,10 @@
 name: ksmi_reasoning
 version: 1
+role: primary
+required_evidence: [rule]
+optional_tools: [execute_sql]
+domain_dependencies: [ksmi_schema]
+token_budget: 512
 description: "Procedurally retrieve and explain KSMI definitions and transitions."
 query_types:
   - KSMI

@@ -1,5 +1,10 @@
 name: project_narrative_analysis
 version: 1
+role: primary
+required_evidence: [narrative, records]
+optional_tools: [search_problem_cluster]
+domain_dependencies: [project_resources]
+token_budget: 512
 description: "Semantic and SQL workflow for project remarks and GROOVY narrative."
 query_types:
   - CONCEPTUAL

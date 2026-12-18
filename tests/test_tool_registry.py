@@ -14,6 +14,7 @@ from esdc.chat.tool_names import sanitize_tool_name
 from esdc.chat.tool_registry import (
     TOOL_ALIASES,
     canonical_tool_name,
+    display_tool_name,
     provider_tool_name,
 )
 
@@ -26,7 +27,8 @@ def test_registered_tools_are_reserved_under_both_names():
             == provider_tool_name(alias)
             == sanitize_tool_name(display)
         )
-        assert canonical_tool_name(alias) == display
+        assert display_tool_name(alias) == display
+        assert canonical_tool_name(alias) == canonical_tool_name(display)
     registered = {
         alias: tool.name
         for module in (tools, smart_query)
@@ -36,7 +38,8 @@ def test_registered_tools_are_reserved_under_both_names():
     assert registered["execute_sql"] == "SQL Executor"
     specs = []
     for alias, display in registered.items():
-        assert canonical_tool_name(alias) == canonical_tool_name(display) == display
+        assert canonical_tool_name(alias) == canonical_tool_name(display) == alias
+        assert canonical_tool_name(provider_tool_name(display)) == alias
         specs.extend([{"name": alias}, {"function": {"name": display}}])
     specs.extend([{"name": "Shell Executor"}, {"name": "Code Interpreter"}])
     _, external, filtered = categorize_tools(specs)

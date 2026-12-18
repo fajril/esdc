@@ -1,5 +1,10 @@
 name: document_evidence
 version: 1
+role: primary
+required_evidence: [document_read]
+optional_tools: [get_document_structure, search_within_document, read_document_section, read_document_pages]
+domain_dependencies: [documents]
+token_budget: 512
 description: "Search, read, and aggregate document evidence without conflation."
 query_types:
   - DOCUMENT

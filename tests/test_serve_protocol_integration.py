@@ -78,39 +78,56 @@ def _events(response):
     ]
 
 
-async def test_openai_sdk_defaults_and_stream_accumulation(monkeypatch):
+@pytest.mark.parametrize("composite", [False, True])
+async def test_openai_sdk_defaults_and_stream_accumulation(monkeypatch, composite):
     """Exercise SDK parsing and assembly as well as the raw wire format."""
     from openai import AsyncOpenAI
 
     text = "Cadangan nasional 測試"
     _mock_model(monkeypatch, lambda _: {"content": text})
+    settings = Config.get_iris_config() | {"composite_routing": composite}
+    monkeypatch.setattr(Config, "get_iris_config", lambda: settings)
+    # This provider emits prose without a tool call. A guarded factual route
+    # must suppress it in both final messages and live deltas.
+    expected = (
+        "Belum dapat dipastikan. Bukti yang belum terverifikasi: "
+        "data laporan untuk periode yang diminta."
+        if composite
+        else text
+    )
     prompt = "berapa cadangan nasional?"
     async with _client() as client:
         sdk = AsyncOpenAI(
             base_url="http://local/v1", api_key="local", http_client=client
         )
         response = await sdk.responses.create(input=prompt, model="iris")
-        assert response.output_text == text
+        assert response.output_text == expected
         async with sdk.responses.stream(input=prompt, model="iris") as stream:
-            assert (await stream.get_final_response()).output_text == text
+            assert (await stream.get_final_response()).output_text == expected
 
         async with sdk.chat.completions.stream(
             model="iris", messages=[{"role": "user", "content": prompt}]
         ) as chat:
             message = (await chat.get_final_completion()).choices[0].message
-            assert message.role == "assistant" and message.content == text
+            assert message.role == "assistant" and message.content == expected
 
         legacy = await client.post("/v1/responses", json={"input": prompt})
         assert _events(legacy)[-1]["type"] == "response.completed"
+        if composite:
+            assert text not in legacy.text and expected in legacy.text
 
 
+@pytest.mark.parametrize("composite", [False, True])
 @pytest.mark.parametrize("window", [65536, 4096])
 async def test_concurrent_protocols_with_isolated_inputs_and_shared_runtime(
     monkeypatch,
     window,
+    composite,
 ):
     """Mock only the provider transport. No external API or user DB is needed."""
     model = "local-fixture"
+    settings = Config.get_iris_config() | {"composite_routing": composite}
+    monkeypatch.setattr(Config, "get_iris_config", lambda: settings)
     seen = Counter()
     received = {}
 
@@ -240,7 +257,11 @@ async def test_concurrent_protocols_with_isolated_inputs_and_shared_runtime(
                     if chat
                     else result["output"][-1]["content"][0]["text"]
                 )
-            assert answer == f"answer-req{i}-中", response.text
+            if composite:
+                assert answer.startswith("Belum dapat dipastikan."), response.text
+                assert "answer-req" not in response.text
+            else:
+                assert answer == f"answer-req{i}-中", response.text
             assert received[f"req{i}"] == min(cap, window // 4)
 
         await asyncio.gather(*(run(i) for i in range(8)))
@@ -392,7 +413,8 @@ async def test_factual_query_uses_chat_table_and_cites_its_result(
         turns.append([t["function"]["name"] for t in options["tools"]])
         if len(turns) == 1:
             return {
-                "content": "",
+                "content": "premature estimate",
+                "additional_kwargs": {"reasoning_content": "premature reasoning"},
                 "tool_calls": [
                     {
                         "name": "simple_data_query",
@@ -412,7 +434,9 @@ async def test_factual_query_uses_chat_table_and_cites_its_result(
     result = _events(response)[-1]["response"] if stream else response.json()
     assert result["status"] == "completed", result
     assert len(turns) == 2 and "simple_data_query" in turns[0]
+    assert "premature" not in response.text
     call, output, message = result["output"]
+    assert message["content"][0]["text"] == "See the table."
     assert call["call_id"] == output["call_id"] == "national"
     data = json.loads(output["output"][0]["text"])
     assert data["report_year"] == 2024 and data["uncertainty"] == "2P (P50/Mid)"
@@ -421,9 +445,67 @@ async def test_factual_query_uses_chat_table_and_cites_its_result(
     ]
     source = {"resource_type": "sql_query", "resource_id": "nkri_resources"}
     assert output["source"] == source
+    (detailed,) = output["sources"]
+    assert source.items() <= detailed.items()
+    assert detailed["period"] == 2024 and detailed["revision"]
+    assert detailed["filters"]["uncertainty"] == "2P (P50/Mid)"
     assert message["content"][0]["annotations"] == [
         {"type": "source_citation", **source}
     ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_revision_sources_and_follow_up_through_responses(
+    tmp_path, monkeypatch, stream
+):
+    from esdc.chat.domain_knowledge.instance_graph import InstanceGraphManager
+    from tests.knowledge.test_revision_evidence import (
+        QUESTION,
+        revision_dialogue,
+        seed_revision,
+    )
+
+    ids, docs, _ = seed_revision(tmp_path, monkeypatch)
+    replies = iter(revision_dialogue(ids, docs))
+
+    def reply(_):
+        msg = next(replies)
+        return {"content": msg.content, "tool_calls": msg.tool_calls}
+
+    _mock_model(monkeypatch, reply)
+
+    async def send(history):
+        response = await client.post(
+            "/v1/responses", json={"input": history, "stream": stream}
+        )
+        assert response.status_code == 200, response.text
+        result = _events(response)[-1]["response"] if stream else response.json()
+        assert result["status"] == "completed", result
+        return result["output"]
+
+    InstanceGraphManager.reset_for_tests()
+    try:
+        async with _client() as client:
+            user = {"role": "user", "content": QUESTION}
+            output = await send([user])
+            answer = output[-1]["content"][0]
+            assert "Realisasi: 6" in answer["text"]
+            refs = answer["annotations"]
+            assert any(ref.get("rel") == "REVISES" for ref in refs)
+            assert {
+                ref["doc_id"]
+                for ref in refs
+                if ref.get("start_page") == 2 and ref.get("quote_sha256")
+            } == set(docs)
+            assert any(ref.get("query_sha256") and ref.get("revision") for ref in refs)
+            follow = await send(
+                [user, *output, {"role": "user", "content": "Apa pengecualiannya?"}]
+            )
+            clause = follow[-1]["content"][0]
+            assert clause["text"] == "Tunda saat banjir."
+            assert {ref["doc_id"] for ref in clause["annotations"]} == {docs[1]}
+    finally:
+        InstanceGraphManager.reset_for_tests()
 
 
 async def test_same_client_tool_name_different_schemas(monkeypatch):
@@ -485,8 +567,11 @@ async def test_provider_timeout_is_not_a_successful_answer(monkeypatch, chat):
         assert error["error"]["type"] == "timeout"
 
 
+@pytest.mark.parametrize("composite", [False, True])
 @pytest.mark.parametrize("chat", [False, True])
-async def test_stream_failover_stops_after_the_first_visible_token(monkeypatch, chat):
+async def test_stream_failover_stops_after_the_first_visible_token(
+    monkeypatch, chat, composite
+):
     """Only retry an unstarted answer; a new answer would corrupt the prefix."""
     from langchain_core.messages import AIMessageChunk
     from langchain_core.outputs import ChatGenerationChunk
@@ -495,6 +580,8 @@ async def test_stream_failover_stops_after_the_first_visible_token(monkeypatch, 
     from esdc.metrics import current_request
     from esdc.providers.openai_compatible import OpenAICompatibleProvider
 
+    settings = Config.get_iris_config() | {"composite_routing": composite}
+    monkeypatch.setattr(Config, "get_iris_config", lambda: settings)
     Config.save_model_assignment(
         "chat",
         TaskAssignment(
@@ -536,9 +623,24 @@ async def test_stream_failover_stops_after_the_first_visible_token(monkeypatch, 
                 text = "".join(e["choices"][0]["delta"]["content"] for e in events)
             else:
                 result = events[-1]["response"]
-                assert result["status"] == ("incomplete" if partial else "completed")
-                text = result["output"][0]["content"][0]["text"]
-            assert text == ("prefix" if partial else "backup answer")
+                if composite and partial:
+                    assert result["error"]["type"] == "server_error"
+                    assert not result["output"]
+                    text = ""
+                else:
+                    assert result["status"] == (
+                        "incomplete" if partial else "completed"
+                    )
+                    text = result["output"][0]["content"][0]["text"]
+            if composite:
+                assert (
+                    "prefix" not in response.text
+                    and "backup answer" not in response.text
+                )
+                if not partial:
+                    assert text.startswith("Belum dapat dipastikan.")
+            else:
+                assert text == ("prefix" if partial else "backup answer")
             assert attempts == (
                 ["local-fixture"] if partial else ["local-fixture", "backup"]
             )

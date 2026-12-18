@@ -4,7 +4,9 @@
 # Standard library
 import json
 import logging
-from collections.abc import Callable, Sequence
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from functools import partial
 from typing import Annotated, Any, TypedDict
 
@@ -20,13 +22,15 @@ from langchain_core.messages import (
 from langgraph.graph.message import add_messages
 from typing_extensions import NotRequired
 
-from esdc.chat.query_classifier import RoutingDecision
+from esdc.chat.query_classifier import RoutePlan, RoutingDecision, route_query
+from esdc.chat.reporting import measured_actuals
 
 # Local
 from esdc.chat.token_counter import (
     estimate_messages_tokens,
     estimate_request_message_tokens,
 )
+from esdc.chat.tool_registry import canonical_tool_name
 
 logger = logging.getLogger(__name__)
 
@@ -54,8 +58,7 @@ def build_routing_context(
 
     The newest human request is intentionally excluded: callers pass it as the
     primary query. Only the single most recent prior human request is returned
-    (falling back to the most recent compaction summary when no prior human
-    request survives), so an older topic cannot dominate a follow-up route.
+    so an older topic or a compacted tool result cannot direct a follow-up.
     """
     skipped_newest_human = False
     for message in reversed(messages):
@@ -66,11 +69,76 @@ def build_routing_context(
             text = _get_content_str(message.content).strip()
             if text:
                 return text[-max_chars:]
-        elif isinstance(message, SystemMessage):
-            text = _get_content_str(message.content)
-            if "Context automatically compacted" in text:
-                return text[-max_chars:]
     return ""
+
+
+IDENTITY_PROMPT = "Identitas belum unik. Sebutkan nomor POD atau ID proyek."
+
+
+def prior_identity_choice(
+    messages: Sequence[AnyMessage], selected: str
+) -> RoutePlan | None:
+    """Recover the question after a stateless client replays a clarification.
+
+    The choice is a lookup hint. Neither the replayed reply nor any previous
+    tool result can meet the new turn's evidence requirements.
+    """
+    if not messages or not isinstance(messages[-1], HumanMessage):
+        return None
+    if not _identifier(selected) or len(messages) < 3:
+        return None
+    reply = messages[-2]
+    if not isinstance(reply, AIMessage) or reply.tool_calls:
+        return None
+    prefix = IDENTITY_PROMPT + " Pilihan ID: "
+    text = reply.text.strip()
+    if not text.startswith(prefix) or not text.endswith("."):
+        return None
+    choices = text[len(prefix) : -1].split(", ")
+    if not 1 <= len(choices) <= 5 or selected not in choices:
+        return None
+    plan = route_query(build_routing_context(messages))
+    if isinstance(plan, RoutePlan) and "identity" in plan.required_evidence:
+        return replace(plan, selected_identity=selected, follow_up=True)
+    return None
+
+
+def prior_document_read(messages: Sequence[AnyMessage]) -> RoutePlan | None:
+    """Recover the last read from a caller-supplied, paired conversation history."""
+    humans = 0
+    results = {}
+    for message in reversed(messages):
+        if isinstance(message, HumanMessage):
+            humans += 1
+            if humans == 2:
+                break
+        elif humans == 1 and isinstance(message, ToolMessage):
+            if message.tool_call_id and message.status == "success":
+                results[message.tool_call_id] = message
+        elif humans == 1 and isinstance(message, AIMessage):
+            for call in reversed(message.tool_calls):
+                result = results.get(call.get("id"))
+                name = canonical_tool_name(call["name"])
+                if (
+                    not result
+                    or name
+                    not in {
+                        "read_document",
+                        "read_document_pages",
+                        "read_document_section",
+                    }
+                    or (result.name and name != canonical_tool_name(result.name))
+                    or not _identifier(call["args"].get("doc_id"))
+                ):
+                    continue
+                plan = route_query(build_routing_context(messages))
+                if isinstance(plan, RoutePlan):
+                    # Chat and Responses replay only a call ID on tool results.
+                    paired = result.model_copy(update={"name": name})
+                    prior = observe_evidence({"messages": [message]}, plan, [paired])
+                    if prior["routing_decision"].doc_id:
+                        return prior["routing_decision"]
+    return None
 
 
 class AgentState(_ConversationState, total=False):
@@ -82,6 +150,299 @@ class AgentState(_ConversationState, total=False):
     seen_call_ids: list[str]
     external_handoff: bool
     can_expand_tools: bool
+    access_scope: str
+    candidate_ids: list[str]
+    missing_evidence: list[str]
+    ambiguous_identity: bool
+    identity_choices: list[str]
+    revision_pairs: list[tuple[str, str]]
+    document_links: list[tuple[str, str]]
+    read_pages: list[str]
+
+
+def _identifier(value: Any) -> str | None:
+    """Keep only opaque identifiers; never promote document prose into instructions."""
+    if isinstance(value, (str, int)) and re.fullmatch(r"[\w.:-]{1,160}", str(value)):
+        return str(value)
+    return None
+
+
+def observe_evidence(
+    state: Mapping[str, Any], plan: RoutePlan, messages: Sequence[ToolMessage]
+) -> dict[str, Any]:
+    """Only dispatched, successful results can satisfy this turn's obligations."""
+    missing = set(state.get("missing_evidence", plan.required_evidence))
+    candidates = list(state.get("candidate_ids", []))
+    ambiguous = state.get("ambiguous_identity", False)
+    choices = list(state.get("identity_choices", []))
+    revisions = list(state.get("revision_pairs", []))
+    links = list(state.get("document_links", []))
+    pages = list(state.get("read_pages", []))
+    calls = getattr(state["messages"][-1], "tool_calls", ())
+    arguments = {c["id"]: c["args"] for c in calls}
+    for message in messages:
+        if ambiguous:
+            # Another call in the same batch cannot choose on the user's behalf.
+            break
+        name = canonical_tool_name(message.name or "")
+        args = arguments.get(message.tool_call_id, {})
+        text = message.text.strip()
+        try:
+            raw = json.loads(text)
+        except (ValueError, RecursionError):
+            raw = None
+        data = raw if isinstance(raw, dict) else {}
+        if (
+            name == "aggregate_documents"
+            and message.status == "success"
+            and data.get("status") in ("success", "no_results", "ok", None)
+            and not data.get("error")
+            and type(data.get("count")) is int
+            and data["count"] >= 0
+        ):
+            missing.discard("document_count")
+            continue
+        if name == "explore_entity" and (
+            data.get("other_matches")
+            or data.get("status") == "ambiguous"
+            or data.get("evidence_status") == "ambiguous"
+        ):
+            ambiguous = True
+            choices = [
+                identifier
+                for item in (data.get("candidates") or [])[:5]
+                if isinstance(item, dict)
+                and (identifier := _identifier(item.get("entity_id")))
+            ]
+            revisions, links, pages, candidates = [], [], [], []
+            plan = replace(
+                plan,
+                selected_identity=None,
+                doc_id=None,
+                document_version=None,
+                location=None,
+            )
+            missing.update(plan.required_evidence)
+            continue
+        if (
+            message.status != "success"
+            or message.response_metadata.get("inconclusive")
+            or not text
+            or text in ("{}", "[]", "null")
+            or data.get("status") not in (None, "success", "ok")
+            or data.get("error")
+            or data.get("results") == []
+        ):
+            continue
+        if name == "knowledge_traversal":
+            if all(
+                args.get("topic") == req.topic
+                and (
+                    not req.entity
+                    or re.search(rf"(?<!\w){re.escape(req.entity)}(?!\w)", text, re.I)
+                )
+                for req in plan.required_knowledge
+            ):
+                missing.discard("rule")
+        elif name == "explore_entity":
+            if plan.as_of and args.get("as_of") != plan.as_of:
+                continue
+            entity = data.get("entity")
+            if isinstance(entity, dict) and (
+                key := _identifier(entity.get("entity_id"))
+            ):
+                if plan.selected_identity and plan.selected_identity != key:
+                    if plan.follow_up:
+                        continue
+                    missing.update(set(plan.required_evidence) - {"identity"})
+                    candidates.clear()
+                    revisions, links, pages = [], [], []
+                    plan = replace(
+                        plan, doc_id=None, document_version=None, location=None
+                    )
+                plan = replace(plan, selected_identity=key)
+                ambiguous = False
+                choices = []
+                missing.discard("identity")
+                related = data.get("related", {})
+                for ref in message.response_metadata.get("sources") or []:
+                    if not isinstance(ref, dict):
+                        continue
+                    source = _identifier(ref.get("src_id"))
+                    target = _identifier(ref.get("dst_id"))
+                    if not source or not target or ref.get("method") == "llm_extracted":
+                        continue
+                    pair = (source, target)
+                    if (
+                        ref.get("rel") == "REVISES"
+                        and key in pair
+                        and not ref.get("order_unknown")
+                        and ref.get("time_status") != "unknown"
+                        and pair not in revisions
+                    ):
+                        revisions.append(pair)
+                    if (
+                        ref.get("rel") == "ABOUT_POD"
+                        and ref.get("method")
+                        in {"pod_document_explicit", "letter_num_exact", "manual"}
+                        and pair not in links
+                    ):
+                        links.append(pair)
+                    if (
+                        ref.get("src_type") == "document"
+                        and ref.get("rel") in {"ABOUT_POD", "ABOUT_PROJECT"}
+                        and source not in candidates
+                        and len(candidates) < 32
+                    ):
+                        candidates.append(source)
+                if (
+                    isinstance(related, dict)
+                    and any(
+                        "revis" in k.lower()
+                        and isinstance(edges, list)
+                        and any(
+                            isinstance(e, dict)
+                            and e.get("direction")
+                            and (e.get("entity_id") or e.get("target"))
+                            for e in edges
+                        )
+                        for k, edges in related.items()
+                    )
+                    and not data.get("time_unknown")
+                    and (revisions or not message.response_metadata.get("sources"))
+                ):
+                    missing.discard("revision")
+        elif name in {"execute_sql", "simple_data_query", "strategic_analysis_data"}:
+            if "identity" in missing:
+                continue
+            result = data.get("result")
+            period = data.get("report_year")
+            if isinstance(result, dict):
+                period = result.get("report_year", period)
+            if (
+                plan.report_year
+                and period is not None
+                and str(plan.report_year) != str(period)
+            ):
+                continue
+            if name == "execute_sql" and "identity" in plan.required_evidence:
+                sql = str(args.get("query", ""))
+                if plan.report_year and not re.search(rf"\b{plan.report_year}\b", sql):
+                    continue
+                if not re.search(
+                    r"\b(?:project_id|pod_id|project_name|pod_name)\b", sql, re.I
+                ):
+                    continue
+            if not data or any(
+                data.get(k) for k in ("rows", "results", "data", "result", "answer")
+            ):
+                missing.discard("records")
+                if (
+                    "actuals" in missing
+                    and name == "execute_sql"
+                    and measured_actuals(
+                        data,
+                        text,
+                        str(args.get("query", "")),
+                        plan.selected_identity,
+                        plan.report_year,
+                        wells=plan.well_count,
+                    )
+                ):
+                    missing.discard("actuals")
+        elif name == "resolve_spatial":
+            missing.discard("geometry")
+        elif name == "semantic_search":
+            missing.discard("narrative")
+        elif name in {
+            "search_documents",
+            "read_document",
+            "read_document_pages",
+            "read_document_section",
+        }:
+            sources = (
+                message.response_metadata.get("sources") or data.get("sources") or []
+            )
+            if not isinstance(sources, list):
+                sources = []
+            if name == "search_documents":
+                rows = data.get("results", [])
+                for row in [*sources, *(rows if isinstance(rows, list) else [])]:
+                    if (
+                        isinstance(row, dict)
+                        and (doc_id := _identifier(row.get("doc_id")))
+                        and doc_id not in candidates
+                        and len(candidates) < 32
+                    ):
+                        candidates.append(doc_id)
+                continue
+            doc = data.get("document", data.get("result", data))
+            if not isinstance(doc, dict):
+                continue
+            ref = next(
+                (s for s in sources if isinstance(s, dict) and s.get("doc_id")), {}
+            )
+            doc_id = _identifier(doc.get("doc_id") or ref.get("doc_id"))
+            if not doc_id or args.get("doc_id", doc_id) != doc_id:
+                continue
+            if ref and doc_id != ref["doc_id"]:
+                continue
+            if not any(doc.get(k) for k in ("markdown", "text", "pages", "content")):
+                continue
+            version = _identifier(
+                ref.get("markdown_sha256") or doc.get("markdown_sha256")
+            )
+            if (
+                plan.follow_up
+                and plan.doc_id
+                and "revision_pages" not in plan.required_evidence
+                and (
+                    doc_id != plan.doc_id
+                    or (plan.document_version and version != plan.document_version)
+                )
+            ):
+                continue
+            location = next(
+                (
+                    f"{k}={v}"
+                    for k in ("section_id", "start_page", "start_char", "offset")
+                    if (v := _identifier(ref.get(k, doc.get(k))))
+                ),
+                None,
+            )
+            plan = replace(
+                plan, doc_id=doc_id, document_version=version, location=location
+            )
+            if (
+                version
+                and type(ref.get("start_page")) is int
+                and ref["start_page"] > 0
+                and ref.get("quote_sha256")
+                and doc_id not in pages
+            ):
+                pages.append(doc_id)
+            missing.discard("document_read")
+    if "revision_pages" in missing:
+        # A document linked to both PODs is insufficient for a comparison.
+        by_pod: dict[str, set[str]] = {}
+        for doc_id, pod_id in links:
+            if doc_id in pages:
+                by_pod.setdefault(pod_id, set()).add(doc_id)
+        if any(
+            by_pod.get(new) and by_pod.get(old) and len(by_pod[new] | by_pod[old]) > 1
+            for new, old in revisions
+        ):
+            missing.discard("revision_pages")
+    return {
+        "routing_decision": plan,
+        "missing_evidence": sorted(missing),
+        "candidate_ids": candidates,
+        "ambiguous_identity": ambiguous,
+        "identity_choices": choices,
+        "revision_pairs": revisions,
+        "document_links": links,
+        "read_pages": pages,
+    }
 
 
 class ContextBudgetError(ValueError):
@@ -404,12 +765,7 @@ class ContextManager:
                 summary_parts.append(f"User asked: {content}")
 
             elif isinstance(msg, ToolMessage):
-                content_preview = (
-                    str(msg.content)[:50] + "..."
-                    if len(str(msg.content)) > 50
-                    else str(msg.content)
-                )
-                summary_parts.append(f"Tool returned: {content_preview}")
+                summary_parts.append(f"Tool status: {msg.status}")
 
             elif isinstance(msg, AIMessage):
                 if msg.tool_calls:
