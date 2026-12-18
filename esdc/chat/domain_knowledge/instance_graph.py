@@ -1,4 +1,4 @@
-"""LadybugDB instance graph over learned corpus knowledge.
+"""LadybugDB and SQLite instance graphs over learned corpus knowledge.
 
 Disposable in-memory index rebuilt from one read-only snapshot of esdc.sqlite
 (kg_edge + current registry masters + documents) on first access, then reused
@@ -14,23 +14,39 @@ import logging
 import re
 import sqlite3
 import threading
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import ladybug as lb
 import yaml
 
-from esdc.chat.domain_knowledge.graph_search import GraphSearch, SearchIndex
+from esdc.chat.domain_knowledge.graph_search import (
+    GraphSearch,
+    SearchIndex,
+    SQLiteSearch,
+    normalize_alias,
+    query_alias,
+)
+from esdc.chat.domain_knowledge.instance_graph_walk import (
+    compare,
+    validate_request,
+    walk,
+)
+from esdc.configs import Config
 from esdc.knowledge.freshness import (
     committed_marker_metadata,
     knowledge_freshness,
     knowledge_freshness_markers,
 )
+from esdc.knowledge.publication import knowledge_revision
 from esdc.pod_registry.migrations import _validate_existing_v2_registry
 from esdc.pod_registry.store import get_esdc_sqlite_path, get_sqlite_readonly_connection
+from esdc.sql_worker import check_cancelled
+
+if TYPE_CHECKING:
+    import ladybug as lb
 
 logger = logging.getLogger(__name__)
 
@@ -81,6 +97,7 @@ class _SourceSnapshot:
     entity_nodes: tuple[sqlite3.Row, ...]
     project_masters: tuple[sqlite3.Row, ...]
     project_resources: tuple[sqlite3.Row, ...]
+    evidence: tuple[sqlite3.Row, ...] = ()
 
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -301,13 +318,6 @@ _BUILD_MARKER_MOVED = "marker_moved"
 _BUILD_ATTEMPTS = 2
 
 
-def _cypher_escape(s: str) -> str:
-    s = s.replace("\\", "\\\\")
-    s = s.replace("'", "\\'")
-    s = s.replace('"', '\\"')
-    return s
-
-
 # -- public query read-only guard -------------------------------------
 #
 # The instance graph is a disposable read-only index rebuilt from sqlite;
@@ -410,18 +420,6 @@ def _validate_read_only(cypher: str) -> None:
             raise ValueError(f"read-only: {normalized} is not allowed")
 
 
-def _rel_props_literal(row: sqlite3.Row) -> str:
-    """Format valid_from/valid_to/properties_json as a Cypher props body."""
-    parts: list[str] = []
-    for key in ("valid_from", "valid_to", "properties_json"):
-        value = row[key]
-        if value is None:
-            parts.append(f"{key}: null")
-        else:
-            parts.append(f"{key}: '{_cypher_escape(str(value))}'")
-    return ", ".join(parts)
-
-
 class InstanceGraphManager:
     """Rebuild and query a disposable LadybugDB instance graph.
 
@@ -513,6 +511,16 @@ class InstanceGraphManager:
         # Marker fingerprint the published projection was captured from.
         self._build_markers: tuple[Any, ...] | None = None
         self._search: GraphSearch | None = None
+        self._backend = ""
+        self._status = "unavailable"
+        self._cypher_snapshot: _SourceSnapshot | None = None
+        self._identities: dict[tuple[str, str], str] = {}
+        self._aliases: dict[tuple[str, str], list[str]] = {}
+        self._sql: sqlite3.Connection | None = None
+        self._sql_search: SQLiteSearch | None = None
+        self._edges: dict[tuple, dict[str, Any]] = {}
+        self._supports: dict[tuple, list[dict[str, Any]]] = {}
+        self._dates: dict[str, str] = {}
         self._ctor_done = True
 
     @classmethod
@@ -530,18 +538,31 @@ class InstanceGraphManager:
 
     def close(self) -> None:
         with self._lifecycle_lock:
-            self._search = None
-            if self._conn is not None:
-                with contextlib.suppress(Exception):
-                    self._conn.close()
-                self._conn = None
-            if self._db is not None:
-                with contextlib.suppress(Exception):
-                    self._db.close()
-                self._db = None
+            self._edges.clear()
+            self._identities.clear()
+            self._aliases.clear()
+            self._cypher_snapshot = None
+            self._supports.clear()
+            self._dates.clear()
+            self._sql_search = None
+            if self._sql is not None:
+                self._sql.close()
+                self._sql = None
+            self._close_ladybug()
             self._built = False
             self._available = False
             self._build_markers = None
+
+    def _close_ladybug(self) -> None:
+        self._search = None
+        if self._conn is not None:
+            with contextlib.suppress(Exception):
+                self._conn.close()
+            self._conn = None
+        if self._db is not None:
+            with contextlib.suppress(Exception):
+                self._db.close()
+            self._db = None
 
     # -- build --------------------------------------------------------
 
@@ -556,14 +577,24 @@ class InstanceGraphManager:
         bounded, so there is no unbounded loop and no case where a current marker
         is answered by an old graph.
         """
+        # The caller may have been cancelled while waiting for the lifecycle lock.
+        check_cancelled()
+        backend = Config.get_iris_config().get("graph_backend", "ladybug")
+        if backend != self._backend:
+            self.close()
+            self._backend = backend
         markers = self._read_committed_markers()
         if markers is None:
             self.close()
+            self._status = "stale" if self._sqlite_path.is_file() else "unavailable"
             return
         if self._built and markers == self._build_markers:
             return
         self.close()
+        self._status = "unavailable"
         outcome = self._build_and_publish(markers)
+        if outcome == _BUILD_MARKER_MOVED:
+            self._status = "stale"
         if outcome == _BUILD_MARKER_MOVED and allow_retry:
             self._ensure_built(allow_retry=False)
 
@@ -572,7 +603,7 @@ class InstanceGraphManager:
 
         Committed state only: the registry contract, schema and reference-seed
         versions with its updated marker, the knowledge generations and stored
-        basis, the knowledge state updated marker, the relevant raw snapshot
+        basis, the published output revision, the relevant raw snapshot
         revisions and hashes, and the SQLite schema cookie. The corpus is never
         hashed here, and the connection comes from the shared read-only policy, so
         a marker read can never initialize, write, or create the source. Filesystem
@@ -580,6 +611,9 @@ class InstanceGraphManager:
         data_version alone is not a cross-call fingerprint. An absent, unreadable
         or stale marker is reported as ``None`` so no cached graph is served.
         """
+        from esdc.data_cache import data_revision
+        from esdc.knowledge.guideline import default_guideline_path
+
         conn: sqlite3.Connection | None = None
         try:
             conn = get_sqlite_readonly_connection(self._sqlite_path)
@@ -609,6 +643,9 @@ class InstanceGraphManager:
                 metadata,
                 snapshot_rows,
                 schema_cookie,
+                knowledge_revision(conn),
+                Config.get_iris_config()["section_learning"],
+                data_revision(default_guideline_path()),
             )
         except Exception as e:
             logger.warning("[InstanceGraph] marker_refused | error=%s", e)
@@ -650,6 +687,7 @@ class InstanceGraphManager:
             _validate_existing_v2_registry(conn)
             freshness = knowledge_freshness(conn)
             if not freshness.fresh:
+                self._status = "stale"
                 logger.info(
                     "[InstanceGraph] build_skipped | stale_knowledge | "
                     "source_generation=%s knowledge_generation=%s",
@@ -658,11 +696,14 @@ class InstanceGraphManager:
                 )
                 self._available = False
                 return _BUILD_REFUSED
+            check_cancelled()
             snapshot = self._read_source_snapshot(conn)
             if snapshot.edge_count == 0:
                 self._available = False
                 return _BUILD_REFUSED
+            check_cancelled()
             self._project_graph(snapshot)
+            check_cancelled()
         except Exception as e:
             logger.error("[InstanceGraph] build_failed | error=%s", e)
             self.close()
@@ -749,10 +790,21 @@ class InstanceGraphManager:
         edges = tuple(
             conn.execute(
                 "SELECT src_type, src_id, rel, dst_type, dst_id, confidence, "
-                "method, valid_from, valid_to, properties_json FROM kg_edge "
+                "method, valid_from, valid_to, properties_json, evidence, learned_at "
+                "FROM kg_edge "
                 "ORDER BY src_type, src_id, rel, dst_type, dst_id"
             ).fetchall()
         )
+        evidence = ()
+        if _table_exists(conn, "kg_edge_evidence"):
+            evidence = tuple(
+                conn.execute(
+                    "SELECT * FROM kg_edge_evidence WHERE retired_at IS NULL "
+                    "ORDER BY confidence DESC, method='manual' DESC, "
+                    "method='pod_document_explicit' DESC,"
+                    "method='letter_num_exact' DESC,evidence_id"
+                )
+            )
         return _SourceSnapshot(
             edge_count=len(edges),
             edges=edges,
@@ -761,16 +813,104 @@ class InstanceGraphManager:
             entity_nodes=entity_nodes,
             project_masters=project_masters,
             project_resources=project_resources,
+            evidence=evidence,
         )
 
     def _project_graph(self, snapshot: _SourceSnapshot) -> None:
-        """Build the LadybugDB index from captured rows only."""
+        """Both adapters consume exactly the same captured rows."""
+        self._dates = {r["pod_id"]: r["approval_date"] for r in snapshot.pod_nodes}
+        self._edges = {tuple(row[:5]): dict(row) for row in snapshot.edges}
+        for row in snapshot.evidence:
+            key = tuple(
+                row[col] for col in ("src_type", "src_id", "rel", "dst_type", "dst_id")
+            )
+            self._supports.setdefault(key, []).append(dict(row))
+        if self._backend in ("sqlite", "shadow"):
+            try:
+                self._project_sqlite(snapshot)
+            except Exception as exc:
+                if self._backend == "sqlite":
+                    raise
+                self._sql_search = None
+                logger.warning(
+                    "graph_shadow build_failed reason=%s", type(exc).__name__
+                )
+            if self._backend == "sqlite":
+                self._cypher_snapshot = snapshot
+                return
+        self._project_ladybug(snapshot)
+
+    def _project_ladybug(self, snapshot: _SourceSnapshot) -> None:
+        import ladybug as lb
+
         self._db = lb.Database(":memory:")
         self._conn = lb.Connection(self._db)
         self._create_schema()
-        self._load_nodes(snapshot)
-        self._load_edges(snapshot)
-        self._search = GraphSearch(self._conn, _SEARCH_INDEXES)
+        projected = self._load_nodes(snapshot)
+        self._load_edges(snapshot, projected)
+        if self._backend != "sqlite":
+            self._search = GraphSearch(self._conn, _SEARCH_INDEXES)
+
+    def _project_sqlite(self, snapshot: _SourceSnapshot) -> None:
+        # The lifecycle lock serializes cross-thread access. No persistent WAL
+        # reader and no writes (including FTS setup) on the canonical source.
+        db = self._sql = sqlite3.connect(":memory:", check_same_thread=False)
+        db.executescript("""
+            CREATE TABLE nodes(label TEXT, id TEXT, name TEXT, alias TEXT,
+                               PRIMARY KEY(label,id));
+            CREATE INDEX aliases ON nodes(label,alias,id);
+            CREATE TABLE edges(src_type TEXT,src_id TEXT,rel TEXT,
+                               dst_type TEXT,dst_id TEXT,
+                               valid_from TEXT,valid_to TEXT,properties_json TEXT,
+                               PRIMARY KEY(src_type,src_id,rel,dst_type,dst_id));
+            CREATE INDEX incoming ON edges(dst_type,dst_id,rel,src_type,src_id);
+        """)
+        names = self._load_project_names(snapshot)
+        nodes = {("pod", r["pod_id"]): r["pod_name"] or "" for r in snapshot.pod_nodes}
+        nodes.update(
+            {
+                ("document", r["doc_id"]): r["subject"] or ""
+                for r in snapshot.document_nodes
+            }
+        )
+        for kind, key in snapshot.entity_nodes:
+            nodes[kind, key] = names.get(key, key) if kind == "project" else key
+        for src, a, rel, dst, b in self._edges:
+            spec = _REL_MAP.get(rel)
+            if not spec or (_LABEL_TO_TYPE[spec[0]], _LABEL_TO_TYPE[spec[2]]) != (
+                src,
+                dst,
+            ):
+                raise _SchemaDriftError(f"invalid relationship {rel}")
+            if (
+                not a.strip()
+                or not b.strip()
+                or (src, a) not in nodes
+                or (dst, b) not in nodes
+            ):
+                raise _SchemaDriftError(f"missing endpoint for {rel}")
+        db.executemany(
+            "INSERT INTO edges VALUES (?,?,?,?,?,?,?,?)",
+            (
+                key + (r["valid_from"], r["valid_to"], r["properties_json"])
+                for key, r in self._edges.items()
+            ),
+        )
+        search = SQLiteSearch(db, _SEARCH_INDEXES)
+        for label, kind in _LABEL_TO_TYPE.items():
+            check_cancelled()
+            rows = [
+                (key, name, normalize_alias(name))
+                for (typ, key), name in nodes.items()
+                if kind == typ
+            ]
+            db.executemany(
+                "INSERT INTO nodes VALUES (?,?,?,?)", ((label, *row) for row in rows)
+            )
+            search.add(label, rows)
+        db.commit()
+        db.execute("PRAGMA query_only=ON")
+        self._sql_search = search
 
     def _load_project_names(self, snapshot: _SourceSnapshot) -> dict[str, str]:
         """Resolve project_id -> project_name from the same SQLite snapshot.
@@ -801,75 +941,62 @@ class InstanceGraphManager:
                 if "already exists" not in str(e).lower():
                     logger.warning("[InstanceGraph] schema_error | %s", e)
 
-    def _load_nodes(self, snapshot: _SourceSnapshot) -> None:
-        assert self._conn is not None
-        project_names = self._load_project_names(snapshot)
-        pod_label = _TYPE_TO_LABEL["pod"]
-        pod_key = _NODE_KEY_COL[pod_label]
+    def _create_batches(self, clause: str, rows: list[dict[str, Any]]) -> None:
+        """Bind records in batches and reject any MATCH that lost an endpoint."""
+        query = f"UNWIND $rows AS r {clause} RETURN count(*)"
+        for start in range(0, len(rows), 512):
+            check_cancelled()
+            batch = rows[start : start + 512]
+            if self._execute_cypher(query, {"rows": batch}) != [[len(batch)]]:
+                raise _SchemaDriftError("incomplete graph projection")
 
+    def _load_nodes(self, snapshot: _SourceSnapshot) -> set[tuple[str, str]]:
+        names = self._load_project_names(snapshot)
+        groups: dict[str, list[dict[str, Any]]] = {label: [] for label in _SCHEMA.nodes}
         for row in snapshot.pod_nodes:
-            try:
-                pod_id = _cypher_escape(row["pod_id"])
-                pod_name = _cypher_escape(row["pod_name"] or "")
-                letter_num = _cypher_escape(row["pod_letter_num"] or "")
-                approval_date = _cypher_escape(row["approval_date"] or "")
-                pod_type = _cypher_escape(row["pod_type"] or "")
-                rev_num = int(row["rev_num"] or 0)
-                self._conn.execute(
-                    f"CREATE (:{pod_label} {{{pod_key}: '{pod_id}', "
-                    f"pod_name: '{pod_name}', "
-                    f"letter_num: '{letter_num}', "
-                    f"approval_date: '{approval_date}', "
-                    f"pod_type: '{pod_type}', rev_num: {rev_num}}})"
-                )
-            except Exception as e:
-                logger.warning("[InstanceGraph] pod_node_error | %s", e)
-
+            groups[_TYPE_TO_LABEL["pod"]].append(
+                {
+                    "pod_id": row["pod_id"],
+                    "pod_name": row["pod_name"] or "",
+                    "letter_num": row["pod_letter_num"] or "",
+                    "approval_date": row["approval_date"] or "",
+                    "pod_type": row["pod_type"] or "",
+                    "rev_num": int(row["rev_num"] or 0),
+                }
+            )
+        document = _TYPE_TO_LABEL["document"]
         for row in snapshot.document_nodes:
-            try:
-                doc_label = _TYPE_TO_LABEL["document"]
-                doc_key = _NODE_KEY_COL[doc_label]
-                doc_id = _cypher_escape(row["doc_id"])
-                file_name = _cypher_escape(row["file_name"] or "")
-                doc_type = _cypher_escape(row["doc_type"] or "")
-                doc_date = _cypher_escape(row["doc_date"] or "")
-                subject = _cypher_escape(row["subject"] or "")
-                self._conn.execute(
-                    f"CREATE (:{doc_label} {{{doc_key}: '{doc_id}', "
-                    f"file_name: '{file_name}', doc_type: '{doc_type}', "
-                    f"doc_date: '{doc_date}', subject: '{subject}'}})"
-                )
-            except Exception as e:
-                logger.warning("[InstanceGraph] document_node_error | %s", e)
+            groups[document].append(
+                {k: row[k] or "" for k in _SCHEMA.nodes[document].properties}
+            )
+        for kind, key in snapshot.entity_nodes:
+            label = _TYPE_TO_LABEL[kind]
+            values = {_NODE_KEY_COL[label]: key}
+            if kind == "project":
+                values[_NODE_NAME_COL[label]] = names.get(key, key)
+            groups[label].append(values)
 
-        for row in snapshot.entity_nodes:
-            entity_type, entity_id = row[0], row[1]
-            if not isinstance(entity_id, str):
-                continue
-            try:
-                esc_id = _cypher_escape(entity_id)
-                label = _TYPE_TO_LABEL.get(entity_type)
-                if label is None:
-                    continue
-                key_col = _NODE_KEY_COL[label]
-                if entity_type == "project":
-                    esc_name = _cypher_escape(project_names.get(entity_id, entity_id))
-                    self._conn.execute(
-                        f"CREATE (:{label} {{{key_col}: '{esc_id}', "
-                        f"{_NODE_NAME_COL[label]}: '{esc_name}'}})"
-                    )
-                elif entity_type == "field" or entity_type == "working_area":
-                    self._conn.execute(f"CREATE (:{label} {{{key_col}: '{esc_id}'}})")
-            except Exception as e:
-                logger.warning(
-                    "[InstanceGraph] entity_node_error | type=%s id=%s err=%s",
-                    entity_type,
-                    entity_id,
-                    e,
-                )
+        projected = set()
+        for label, rows in groups.items():
+            spec = _SCHEMA.nodes[label]
+            props = ", ".join(f"{k}: r.{k}" for k in spec.properties)
+            self._create_batches(f"CREATE (:{label} {{{props}}})", rows)
+            for row in rows:
+                key = row[spec.key]
+                projected.add((label, key))
+                if self._backend != "sqlite":
+                    name = row[spec.name]
+                    self._identities[label, key] = name
+                    if alias := normalize_alias(name):
+                        self._aliases.setdefault((label, alias), []).append(key)
+        for keys in self._aliases.values():
+            keys.sort()
+        return projected
 
-    def _load_edges(self, snapshot: _SourceSnapshot) -> None:
-        assert self._conn is not None
+    def _load_edges(
+        self, snapshot: _SourceSnapshot, projected: set[tuple[str, str]]
+    ) -> None:
+        groups: dict[str, list[dict[str, Any]]] = {}
         for row in snapshot.edges:
             rel = row["rel"]
             rel_def = _SCHEMA.relationships.get(rel)
@@ -895,31 +1022,26 @@ class InstanceGraphManager:
                 (src_label, src_key, row["src_id"], "src"),
                 (dst_label, dst_key, row["dst_id"], "dst"),
             ):
-                exists = self._execute_cypher(
-                    f"MATCH (n:{label} {{{key}: '{_cypher_escape(node_id)}'}}) "
-                    f"RETURN n.{key} LIMIT 1"
-                )
-                if not exists:
+                if (label, node_id) not in projected:
                     raise _SchemaDriftError(
                         f"kg_edge schema_drift | rel={rel} "
                         f"{side}={row[f'{side}_type']}:{node_id} "
                         f"missing projected node {label} ({key})"
                     )
-            cypher = (
-                f"MATCH (a:{src_label} "
-                f"{{{src_key}: '{_cypher_escape(row['src_id'])}'}}), "
-                f"(b:{dst_label} "
-                f"{{{dst_key}: '{_cypher_escape(row['dst_id'])}'}}) "
+            groups.setdefault(rel, []).append(
+                {k: row[k] for k in ("src_id", "dst_id", *rel_def.properties)}
             )
-            props = _rel_props_literal(row)
-            if set(_ABOUT_EVIDENCE_PROPS) <= set(rel_def.properties):
-                props = (
-                    f"confidence: {float(row['confidence'])}, "
-                    f"method: '{_cypher_escape(row['method'] or '')}', "
-                    f"{props}"
-                )
-            cypher += f"CREATE (a)-[:{rel} {{{props}}}]->(b)"
-            self._conn.execute(cypher)
+
+        for rel, batch in groups.items():
+            spec = _SCHEMA.relationships[rel]
+            src, dst = spec.from_label, spec.to_label
+            props = ", ".join(f"{k}: r.{k}" for k in spec.properties)
+            self._create_batches(
+                f"MATCH (a:{src} {{{_NODE_KEY_COL[src]}: r.src_id}}), "
+                f"(b:{dst} {{{_NODE_KEY_COL[dst]}: r.dst_id}}) "
+                f"CREATE (a)-[:{rel} {{{props}}}]->(b)",
+                batch,
+            )
 
     def _execute_cypher(
         self, cypher: str, parameters: dict[str, Any] | None = None
@@ -954,120 +1076,316 @@ class InstanceGraphManager:
         top_k: int = 5,
         entity_type: str | None = None,
     ) -> list[dict[str, Any]]:
-        if type(top_k) is not int or top_k <= 0:
+        if type(top_k) is not int or not 0 < top_k < 2**63:
             return []
         with self._lifecycle_lock:
             self._ensure_built()
-            if not self._available or self._search is None:
+            if not self._available:
                 return []
-            all_results: list[dict[str, Any]] = []
-            for table in _SEARCH_INDEXES:
-                # Filter before top_k so higher-priority types cannot hide a match.
-                if entity_type is not None and entity_type != _LABEL_TO_TYPE[table]:
-                    continue
-                try:
-                    rows = self._search.find(table, text, top_k)
-                except Exception as e:
+            return self._dispatch("find", self._find, text, top_k, entity_type)
+
+    def _dispatch(self, operation, fn, *args):
+        result = fn(self._backend == "sqlite", *args)
+        if self._backend == "shadow" and self._sql_search is not None:
+            try:
+                reason = compare(operation, result, fn(True, *args))
+                if reason:
                     logger.warning(
-                        "[InstanceGraph] find_error | table=%s error=%s",
-                        table,
-                        type(e).__name__,
+                        "graph_shadow mismatch operation=%s reason=%s",
+                        operation,
+                        reason,
                     )
-                    continue
-                for row in rows:
-                    all_results.append(
-                        {
-                            "entity_type": _LABEL_TO_TYPE[table],
-                            "entity_id": row[_NODE_KEY_COL[table]],
-                            "name": row[_NODE_NAME_COL[table]],
-                            "score": row["score"],
-                        }
-                    )
-            # See _TYPE_PRIORITY docstring: type priority is the primary sort
-            # key (deterministic, intentional entity-resolution policy); raw
-            # score only breaks ties within the same type, where it is
-            # actually comparable.
-            all_results.sort(
-                key=lambda r: (
-                    _TYPE_PRIORITY.get(r["entity_type"], 99),
-                    -r["score"],
-                    r["entity_id"],
+                else:
+                    logger.debug("graph_shadow match operation=%s", operation)
+            except Exception as exc:
+                logger.warning(
+                    "graph_shadow failure operation=%s reason=%s",
+                    operation,
+                    type(exc).__name__,
                 )
+        return result
+
+    def _prefer_identities(
+        self, table: str, text: str, top_k: int, rows: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Keep exact names even when BM25 put them outside the candidate window."""
+        spec = _SCHEMA.nodes[table]
+        key = text.strip()
+        alias = query_alias(text)
+        matches = dict.fromkeys(self._aliases.get((table, alias), [])[:top_k], 1)
+        if (table, key) in self._identities:
+            matches[key] = 0
+        return [
+            {
+                spec.key: key,
+                spec.name: self._identities[table, key],
+                "score": 2.0 - tier,
+                "_tier": tier,
+            }
+            for key, tier in matches.items()
+        ] + [row for row in rows if row[spec.key] not in matches]
+
+    def _find(self, sql: bool, text: str, top_k: int, entity_type: str | None):
+        search = self._sql_search if sql else self._search
+        assert search is not None
+        all_results: list[dict[str, Any]] = []
+        for table in _SEARCH_INDEXES:
+            # Filter before top_k so higher-priority types cannot hide a match.
+            if entity_type is not None and entity_type != _LABEL_TO_TYPE[table]:
+                continue
+            try:
+                rows = search.find(table, text, top_k)
+            except Exception as e:
+                logger.warning(
+                    "[InstanceGraph] find_error | table=%s error=%s",
+                    table,
+                    type(e).__name__,
+                )
+                rows = []
+            if not sql:
+                rows = self._prefer_identities(table, text, top_k, rows)
+            for row in rows:
+                tier = row.get("_tier", 2)
+                score = row["score"]
+                # Fields and working areas use names as keys, not opaque IDs.
+                if tier == 0 and _NODE_KEY_COL[table] == _NODE_NAME_COL[table]:
+                    tier = 1
+                    score = 1.0
+                all_results.append(
+                    {
+                        "entity_type": _LABEL_TO_TYPE[table],
+                        "entity_id": row[_NODE_KEY_COL[table]],
+                        "name": row[_NODE_NAME_COL[table]],
+                        "score": score,
+                        "_tier": tier,
+                    }
+                )
+        # Opaque IDs allow selection after disambiguation. For discovery,
+        # preserve cross-type priority and rank full names before BM25 hits
+        # within each type. Raw scores are only comparable within an index.
+        all_results.sort(
+            key=lambda r: (
+                r["_tier"] != 0,
+                _TYPE_PRIORITY.get(r["entity_type"], 99),
+                r["_tier"],
+                -r["score"],
+                r["entity_id"],
             )
-            return all_results[:top_k]
+        )
+        for hit in all_results:
+            del hit["_tier"]
+        return all_results[:top_k]
 
     def neighbors(
         self, entity_type: str, entity_id: str
     ) -> dict[str, list[dict[str, Any]]]:
         with self._lifecycle_lock:
             self._ensure_built()
-            result: dict[str, list[dict[str, Any]]] = {}
             if not self._available:
-                return result
-            label = _TYPE_TO_LABEL.get(entity_type)
-            if label is None:
-                return result
-            key_col = _NODE_KEY_COL[label]
+                return {}
+            return self._dispatch("neighbors", self._neighbors, entity_type, entity_id)
 
-            for rel, (
-                src_label,
-                src_key,
-                dst_label,
-                dst_key,
-                has_props,
-            ) in _REL_MAP.items():
-                items: list[dict[str, Any]] = []
-                directions: list[tuple[str, str, str, str]] = []
-                # Check both directions independently: self-referential rel
-                # types (e.g. REVISES, POD->POD) have src_label == dst_label,
-                # so an if/elif would miss one direction.
-                if src_label == label:
-                    directions.append((dst_label, dst_key, "outbound", ""))
-                if dst_label == label:
-                    directions.append((src_label, src_key, "inbound", ""))
-
-                for other_label, other_key, direction, _ in directions:
-                    if direction == "outbound":
-                        cols = [f"b.{other_key}", f"b.{_NODE_NAME_COL[other_label]}"]
-                        if has_props:
-                            cols += ["r.confidence", "r.method"]
-                        cypher = (
-                            f"MATCH (a:{label} {{{key_col}: $entity_id}})"
-                            f"-[r:{rel}]->(b:{other_label}) "
-                            f"RETURN {', '.join(cols)}"
-                        )
-                    else:
-                        cols = [f"a.{other_key}", f"a.{_NODE_NAME_COL[other_label]}"]
-                        if has_props:
-                            cols += ["r.confidence", "r.method"]
-                        cypher = (
-                            f"MATCH (a:{other_label})-[r:{rel}]->"
-                            f"(b:{label} {{{key_col}: $entity_id}}) "
-                            f"RETURN {', '.join(cols)}"
-                        )
-
-                    try:
-                        rows = self._execute_cypher(cypher, {"entity_id": entity_id})
-                    except Exception as e:
-                        logger.warning(
-                            "[InstanceGraph] neighbors_error | rel=%s error=%s",
-                            rel,
-                            type(e).__name__,
-                        )
-                        continue
-                    for row in rows:
-                        item: dict[str, Any] = {
-                            "entity_type": _LABEL_TO_TYPE[other_label],
-                            "entity_id": row[0],
-                            "name": row[1],
-                            "confidence": row[2] if has_props else None,
-                            "method": row[3] if has_props else None,
-                            "direction": direction,
-                        }
-                        items.append(item)
-                if items:
-                    result[rel] = items
+    def _neighbors(self, sql: bool, entity_type: str, entity_id: str):
+        if sql:
+            groups = {}
+            for edge in self._adjacent(
+                True, entity_type, entity_id, "both", None, None
+            ):
+                rel = edge["rel"]
+                item = {
+                    k: edge[k]
+                    for k in (
+                        "entity_type",
+                        "entity_id",
+                        "name",
+                        "confidence",
+                        "method",
+                        "direction",
+                    )
+                }
+                if not _REL_MAP[rel][4]:
+                    item.update(confidence=None, method=None)
+                groups.setdefault(rel, []).append(item)
+            return groups
+        result: dict[str, list[dict[str, Any]]] = {}
+        if not self._available:
             return result
+        label = _TYPE_TO_LABEL.get(entity_type)
+        if label is None:
+            return result
+        key_col = _NODE_KEY_COL[label]
+
+        for rel, (
+            src_label,
+            src_key,
+            dst_label,
+            dst_key,
+            has_props,
+        ) in _REL_MAP.items():
+            items: list[dict[str, Any]] = []
+            directions: list[tuple[str, str, str, str]] = []
+            # Check both directions independently: self-referential rel
+            # types (e.g. REVISES, POD->POD) have src_label == dst_label,
+            # so an if/elif would miss one direction.
+            if src_label == label:
+                directions.append((dst_label, dst_key, "outbound", ""))
+            if dst_label == label:
+                directions.append((src_label, src_key, "inbound", ""))
+
+            for other_label, other_key, direction, _ in directions:
+                if direction == "outbound":
+                    cols = [f"b.{other_key}", f"b.{_NODE_NAME_COL[other_label]}"]
+                    if has_props:
+                        cols += ["r.confidence", "r.method"]
+                    cypher = (
+                        f"MATCH (a:{label} {{{key_col}: $entity_id}})"
+                        f"-[r:{rel}]->(b:{other_label}) "
+                        f"RETURN {', '.join(cols)}"
+                    )
+                else:
+                    cols = [f"a.{other_key}", f"a.{_NODE_NAME_COL[other_label]}"]
+                    if has_props:
+                        cols += ["r.confidence", "r.method"]
+                    cypher = (
+                        f"MATCH (a:{other_label})-[r:{rel}]->"
+                        f"(b:{label} {{{key_col}: $entity_id}}) "
+                        f"RETURN {', '.join(cols)}"
+                    )
+
+                try:
+                    rows = self._execute_cypher(cypher, {"entity_id": entity_id})
+                except Exception as e:
+                    logger.warning(
+                        "[InstanceGraph] neighbors_error | rel=%s error=%s",
+                        rel,
+                        type(e).__name__,
+                    )
+                    continue
+                # Match the SQLite ORDER BY for each orientation. The engine's
+                # edge insertion order is not a stable part of the public API.
+                for row in sorted(rows, key=lambda r: r[0]):
+                    item: dict[str, Any] = {
+                        "entity_type": _LABEL_TO_TYPE[other_label],
+                        "entity_id": row[0],
+                        "name": row[1],
+                        "confidence": row[2] if has_props else None,
+                        "method": row[3] if has_props else None,
+                        "direction": direction,
+                    }
+                    items.append(item)
+            if items:
+                result[rel] = items
+        return result
+
+    def _adjacent(
+        self,
+        sql: bool,
+        kind: str,
+        node_id: str,
+        direction: str,
+        relations,
+        cap: int | None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield deterministic one-hop pages, keeping the stored orientation."""
+        check_cancelled()
+        for rel, (src, sk, dst, dk, _) in _REL_MAP.items():
+            if relations is not None and rel not in relations:
+                continue
+            for side, label, other, other_key in (
+                ("outbound", src, dst, dk),
+                ("inbound", dst, src, sk),
+            ):
+                if direction not in ("both", side) or _LABEL_TO_TYPE[label] != kind:
+                    continue
+                out = side == "outbound"
+                if sql:
+                    assert self._sql is not None
+                    here, there = ("src", "dst") if out else ("dst", "src")
+                    rows = self._sql.execute(
+                        f"SELECT e.{there}_id,n.name,e.valid_from,e.valid_to,"
+                        "e.properties_json "
+                        f"FROM edges e JOIN nodes n ON n.id=e.{there}_id AND n.label=? "
+                        f"WHERE e.{here}_type=? AND e.{here}_id=? AND e.rel=? "
+                        f"AND e.{there}_type=? ORDER BY e.{there}_id LIMIT ?",
+                        (other, kind, node_id, rel, _LABEL_TO_TYPE[other], cap or -1),
+                    )
+                else:
+                    a, b = ("a", "b") if out else ("b", "a")
+                    statement = (
+                        f"MATCH (a:{src})-[r:{rel}]->(b:{dst}) "
+                        f"WHERE {a}.{sk if out else dk}=$id "
+                        f"RETURN {b}.{other_key} AS target_id,"
+                        f"{b}.{_NODE_NAME_COL[other]},"
+                        "r.valid_from,r.valid_to,r.properties_json ORDER BY target_id"
+                    )
+                    rows = self._execute_cypher(
+                        statement + (f" LIMIT {cap}" if cap else ""), {"id": node_id}
+                    )
+                for target, name, start, end, props in rows:
+                    key = (
+                        _LABEL_TO_TYPE[src],
+                        node_id if out else target,
+                        rel,
+                        _LABEL_TO_TYPE[dst],
+                        target if out else node_id,
+                    )
+                    projected = self._edges[key]
+                    # A supporting interval may override the compatibility
+                    # row below. Compare the engine projection as well, so
+                    # evidence selection cannot conceal lost edge properties.
+                    if self._backend == "shadow":
+                        for field, value in zip(
+                            _REQUIRED_TEMPORAL_PROPS, (start, end, props), strict=True
+                        ):
+                            if projected[field] != value:
+                                logger.warning(
+                                    "graph_shadow projection mismatch "
+                                    "engine=%s field=%s",
+                                    "sqlite" if sql else "ladybug",
+                                    field,
+                                )
+                    yield {
+                        **projected,
+                        "direction": side,
+                        "name": name,
+                        "entity_type": _LABEL_TO_TYPE[other],
+                        "entity_id": target,
+                        "valid_from": start,
+                        "valid_to": end,
+                        "properties_json": props,
+                        "supports": self._supports.get(key, ()),
+                    }
+
+    def traverse(
+        self,
+        entity_type: str,
+        entity_id: str,
+        *,
+        direction: str = "both",
+        as_of: str | None = None,
+        relation_types: Sequence[str] | None = None,
+        depth: int = 1,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """Breadth-first simple paths. Historical intervals are half-open."""
+        request = validate_request(
+            direction, as_of, relation_types, depth, limit, _REL_MAP
+        )
+        with self._lifecycle_lock:
+            self._ensure_built()
+            if not self._available:
+                return {
+                    "paths": [],
+                    "sources": [],
+                    "status": self._status,
+                    "truncated": False,
+                }
+            return self._dispatch(
+                "traverse", self._walk, entity_type, entity_id, request
+            )
+
+    def _walk(self, sql, entity_type, entity_id, request):
+        return walk(self._adjacent, sql, self._dates, entity_type, entity_id, request)
 
     def query(self, cypher: str) -> list[dict[str, Any]]:
         _validate_read_only(cypher)
@@ -1075,6 +1393,22 @@ class InstanceGraphManager:
             self._ensure_built()
             if not self._available:
                 return []
+            # Raw Cypher is a legacy escape hatch. Only an explicit query
+            # incurs this optional projection when SQLite serves traversal.
+            if self._conn is None and self._cypher_snapshot is not None:
+                try:
+                    self._project_ladybug(self._cypher_snapshot)
+                except Exception as exc:
+                    self._close_ladybug()
+                    logger.warning("Cypher unavailable | reason=%s", type(exc).__name__)
+                    return []
+                except BaseException:
+                    self._close_ladybug()
+                    raise
+                if self._read_committed_markers() != self._build_markers:
+                    self.close()
+                    return []
+                self._cypher_snapshot = None
             assert self._conn is not None
             try:
                 raw = self._conn.execute(cypher)
