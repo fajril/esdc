@@ -10,7 +10,11 @@ from __future__ import annotations
 import json
 import sqlite3
 from dataclasses import dataclass
+from functools import wraps
 from typing import Any
+
+from esdc.knowledge import evidence
+from esdc.knowledge.publication import advance_knowledge_revision
 
 _DDL = """
 CREATE TABLE IF NOT EXISTS kg_edge (
@@ -46,6 +50,28 @@ CREATE TABLE IF NOT EXISTS kg_claim (
 CREATE INDEX IF NOT EXISTS idx_kg_claim_doc ON kg_claim (doc_id);
 CREATE INDEX IF NOT EXISTS idx_kg_claim_subject
     ON kg_claim (subject_type, subject_id);
+CREATE TABLE IF NOT EXISTS kg_claim_evidence (
+    claim_id INTEGER NOT NULL REFERENCES kg_claim(claim_id) ON DELETE CASCADE,
+    doc_id TEXT NOT NULL, section_id TEXT NOT NULL,
+    start_char INTEGER NOT NULL, end_char INTEGER NOT NULL, quote TEXT NOT NULL,
+    PRIMARY KEY(claim_id, section_id, start_char, end_char)
+);
+CREATE INDEX IF NOT EXISTS idx_claim_location_doc ON kg_claim_evidence(doc_id);
+CREATE TABLE IF NOT EXISTS learn_section_state (
+    doc_id TEXT NOT NULL, file_hash TEXT NOT NULL, section_id TEXT NOT NULL,
+    start_char INTEGER NOT NULL, end_char INTEGER NOT NULL,
+    input_hash TEXT NOT NULL, result_json TEXT NOT NULL,
+    PRIMARY KEY(doc_id,file_hash,section_id,start_char,end_char,input_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_section_input ON learn_section_state(doc_id,input_hash);
+CREATE TABLE IF NOT EXISTS learn_generation (
+    singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),
+    active TEXT, candidate TEXT, basis TEXT, model_key TEXT, active_model TEXT
+);
+CREATE TABLE IF NOT EXISTS learn_candidate_doc (
+    generation TEXT NOT NULL, doc_id TEXT NOT NULL,
+    result_json TEXT NOT NULL, PRIMARY KEY(generation,doc_id)
+);
 
 CREATE TABLE IF NOT EXISTS kg_proposal (
     id             INTEGER PRIMARY KEY,
@@ -92,6 +118,9 @@ class Edge:
     valid_from: str | None = None
     valid_to: str | None = None
     properties_json: str | None = None
+    source: str = ""
+    evidence_date: str | None = None
+    time_status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -104,14 +133,61 @@ class Claim:
     subject_id: str | None = None
     evidence: str | None = None
     confidence: float = 0.7
+    locations: tuple[tuple[str, int, int, str], ...] = ()
+    qualifiers: str | None = None
+
+
+def _rollback_owned(method):
+    """A failed standalone write must not leave a pending revision or partial rows."""
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        owned = not self._conn.in_transaction
+        try:
+            return method(self, *args, **kwargs)
+        except BaseException:
+            if owned:
+                self._conn.rollback()
+            raise
+
+    return wrapped
+
+
+def _snapshot(method):
+    """Read the freshness marker, projection and all locations together."""
+
+    @wraps(method)
+    def wrapped(self, *args, **kwargs):
+        if self._conn.in_transaction:
+            return method(self, *args, **kwargs)
+        self._conn.execute("BEGIN")
+        try:
+            return method(self, *args, **kwargs)
+        finally:
+            self._conn.rollback()
+
+    return wrapped
 
 
 class KnowledgeStore:
     """CRUD over kg_edge / kg_claim / kg_proposal / learn_state."""
 
-    def __init__(self, conn: sqlite3.Connection, *, allow_stale: bool = False) -> None:
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        allow_stale: bool = False,
+        revision_managed: bool = False,
+    ) -> None:
         self._conn = conn
         self._allow_stale = allow_stale
+        self._revision_managed = revision_managed
+
+    def begin_change(self) -> None:
+        if not self._conn.in_transaction:
+            self._conn.execute("BEGIN IMMEDIATE")
+        if not self._revision_managed:
+            advance_knowledge_revision(self._conn)
 
     def _readable(self) -> bool:
         if self._allow_stale:
@@ -124,10 +200,14 @@ class KnowledgeStore:
         # executescript commits any pending transaction before it runs. Execute
         # each DDL statement separately so source-change invalidation can own
         # schema initialization and data deletion in one SQLite transaction.
-        for statement in _DDL.split(";"):
+        for statement in (_DDL + evidence.DDL).split(";"):
             if statement.strip():
                 self._conn.execute(statement)
         self._migrate_kg_edge()
+        if "qualifiers_json" not in {
+            r[1] for r in self._conn.execute("PRAGMA table_info(kg_claim)")
+        }:
+            self._conn.execute("ALTER TABLE kg_claim ADD COLUMN qualifiers_json TEXT")
         self._migrate_learn_state()
         if commit:
             self._conn.commit()
@@ -137,9 +217,12 @@ class KnowledgeStore:
             row[1]
             for row in self._conn.execute("PRAGMA table_info(kg_edge)").fetchall()
         }
-        for column in ("valid_from", "valid_to", "properties_json"):
+        for column in ("valid_from", "valid_to", "properties_json", "edge_id"):
             if column not in existing:
                 self._conn.execute(f"ALTER TABLE kg_edge ADD COLUMN {column} TEXT")
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_edge_id ON kg_edge(edge_id)"
+        )
 
     def _migrate_learn_state(self) -> None:
         existing = {
@@ -148,58 +231,25 @@ class KnowledgeStore:
         }
         if "basis_sha256" not in existing:
             self._conn.execute("ALTER TABLE learn_state ADD COLUMN basis_sha256 TEXT")
+        if "active_model" not in {
+            row[1] for row in self._conn.execute("PRAGMA table_info(learn_generation)")
+        }:
+            self._conn.execute(
+                "ALTER TABLE learn_generation ADD COLUMN active_model TEXT"
+            )
 
     # -- edges ------------------------------------------------------------
 
+    @_rollback_owned
     def upsert_edges(self, edges: list[Edge], *, commit: bool = True) -> int:
-        cur = self._conn.executemany(
-            """
-            INSERT INTO kg_edge
-                (src_type, src_id, rel, dst_type, dst_id,
-                 confidence, method, evidence,
-                 valid_from, valid_to, properties_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT (src_type, src_id, rel, dst_type, dst_id) DO UPDATE SET
-                confidence = CASE
-                    WHEN excluded.confidence > kg_edge.confidence
-                    THEN excluded.confidence ELSE kg_edge.confidence END,
-                method = CASE
-                    WHEN excluded.confidence > kg_edge.confidence
-                    THEN excluded.method ELSE kg_edge.method END,
-                evidence = CASE
-                    WHEN excluded.confidence > kg_edge.confidence
-                    THEN excluded.evidence ELSE kg_edge.evidence END,
-                valid_from = CASE
-                    WHEN excluded.confidence > kg_edge.confidence
-                    THEN excluded.valid_from ELSE kg_edge.valid_from END,
-                valid_to = CASE
-                    WHEN excluded.confidence > kg_edge.confidence
-                    THEN excluded.valid_to ELSE kg_edge.valid_to END,
-                properties_json = CASE
-                    WHEN excluded.confidence > kg_edge.confidence
-                    THEN excluded.properties_json ELSE kg_edge.properties_json END
-            """,
-            [
-                (
-                    e.src_type,
-                    e.src_id,
-                    e.rel,
-                    e.dst_type,
-                    e.dst_id,
-                    e.confidence,
-                    e.method,
-                    e.evidence,
-                    e.valid_from,
-                    e.valid_to,
-                    e.properties_json,
-                )
-                for e in edges
-            ],
-        )
+        if edges:
+            self.begin_change()
+            evidence.reconcile(self._conn, edges)
         if commit:
             self._conn.commit()
-        return cur.rowcount if cur.rowcount and cur.rowcount > 0 else len(edges)
+        return len(edges)
 
+    @_rollback_owned
     def delete_doc_edges(
         self,
         doc_id: str,
@@ -207,21 +257,15 @@ class KnowledgeStore:
         method: str | None = None,
         commit: bool = True,
     ) -> int:
-        if method is None:
-            cursor = self._conn.execute(
-                "DELETE FROM kg_edge WHERE src_type = 'document' AND src_id = ?",
-                (doc_id,),
-            )
-        else:
-            cursor = self._conn.execute(
-                "DELETE FROM kg_edge WHERE src_type = 'document' AND src_id = ? "
-                "AND method = ?",
-                (doc_id, method),
-            )
+        self.begin_change()
+        _, removed = evidence.reconcile(
+            self._conn, [], document=doc_id, methods={method} if method else None
+        )
         if commit:
             self._conn.commit()
-        return cursor.rowcount
+        return removed
 
+    @_snapshot
     def edges_for(self, entity_type: str, entity_id: str) -> list[Edge]:
         if not self._readable():
             return []
@@ -240,18 +284,23 @@ class KnowledgeStore:
 
     # -- claims -----------------------------------------------------------
 
+    @_rollback_owned
     def replace_claims(
         self, doc_id: str, claims: list[Claim], *, commit: bool = True
     ) -> int:
+        self.begin_change()
+        self._conn.execute("DELETE FROM kg_claim_evidence WHERE doc_id=?", (doc_id,))
         self._conn.execute("DELETE FROM kg_claim WHERE doc_id = ?", (doc_id,))
-        self._conn.executemany(
-            """
+        for c in claims:
+            if c.doc_id != doc_id:
+                raise ValueError("claim document mismatch")
+            row = self._conn.execute(
+                """
             INSERT INTO kg_claim
                 (doc_id, claim_type, subject_type, subject_id,
-                 predicate, value_json, evidence, confidence)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 predicate, value_json, evidence, confidence, qualifiers_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            [
                 (
                     c.doc_id,
                     c.claim_type,
@@ -261,10 +310,13 @@ class KnowledgeStore:
                     json.dumps(c.value, ensure_ascii=False),
                     c.evidence,
                     c.confidence,
-                )
-                for c in claims
-            ],
-        )
+                    c.qualifiers,
+                ),
+            )
+            self._conn.executemany(
+                "INSERT INTO kg_claim_evidence VALUES(?,?,?,?,?,?)",
+                [(row.lastrowid, doc_id, *loc) for loc in c.locations],
+            )
         if commit:
             self._conn.commit()
         return len(claims)
@@ -273,16 +325,37 @@ class KnowledgeStore:
         rows = self._conn.execute(
             f"""
             SELECT doc_id, claim_type, predicate, value_json,
-                   subject_type, subject_id, evidence, confidence
+                   subject_type, subject_id, evidence, confidence,
+                   claim_id, qualifiers_json
             FROM kg_claim WHERE {where}
             """,
             params,
         ).fetchall()
         return [
-            Claim(r[0], r[1], r[2], json.loads(r[3]), r[4], r[5], r[6], r[7])
+            Claim(
+                r[0],
+                r[1],
+                r[2],
+                json.loads(r[3]),
+                r[4],
+                r[5],
+                r[6],
+                r[7],
+                tuple(
+                    tuple(loc)
+                    for loc in self._conn.execute(
+                        "SELECT section_id,start_char,end_char,quote "
+                        "FROM kg_claim_evidence "
+                        "WHERE claim_id=? ORDER BY start_char,end_char",
+                        (r[8],),
+                    )
+                ),
+                r[9],
+            )
             for r in rows
         ]
 
+    @_snapshot
     def claims_for(self, subject_type: str, subject_id: str) -> list[Claim]:
         if not self._readable():
             return []
@@ -290,6 +363,7 @@ class KnowledgeStore:
             "subject_type = ? AND subject_id = ?", (subject_type, subject_id)
         )
 
+    @_snapshot
     def claims_for_doc(self, doc_id: str) -> list[Claim]:
         if not self._readable():
             return []
@@ -297,9 +371,11 @@ class KnowledgeStore:
 
     # -- proposals --------------------------------------------------------
 
+    @_rollback_owned
     def bump_proposal(
         self, proposal_type: str, name: str, doc_id: str, *, commit: bool = True
     ) -> None:
+        self.begin_change()
         row = self._conn.execute(
             "SELECT sample_doc_ids FROM kg_proposal "
             "WHERE proposal_type = ? AND name = ?",
@@ -327,6 +403,7 @@ class KnowledgeStore:
         if commit:
             self._conn.commit()
 
+    @_snapshot
     def pending_proposals(self) -> list[dict[str, Any]]:
         if not self._readable():
             return []
@@ -360,6 +437,7 @@ class KnowledgeStore:
             or (basis_sha256 is not None and row[1] != basis_sha256)
         )
 
+    @_rollback_owned
     def mark_learned(
         self,
         doc_id: str,
@@ -368,6 +446,7 @@ class KnowledgeStore:
         basis_sha256: str | None = None,
         commit: bool = True,
     ) -> None:
+        self.begin_change()
         self._conn.execute(
             "INSERT INTO learn_state (doc_id, source_hash, basis_sha256) "
             "VALUES (?, ?, ?) "

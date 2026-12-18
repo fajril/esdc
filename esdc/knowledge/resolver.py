@@ -8,14 +8,15 @@ canonical raw API resource rows).
 from __future__ import annotations
 
 import difflib
+import json
 import logging
 import sqlite3
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import duckdb
 
-from esdc.corpus.pod_matcher import PodMatcher
+from esdc.corpus.pod_matcher import PodMatcher, _norm
 from esdc.knowledge.extractor import ExtractionResult
 from esdc.knowledge.store import Claim, Edge
 from esdc.pod_registry.migrations import _validate_existing_v2_registry
@@ -38,23 +39,19 @@ def _unique_name_lookup(rows: list[tuple[Any, Any]]) -> dict[str, str]:
     for name, ident in rows:
         if name is None or ident is None:
             continue
-        key = str(name).strip().casefold()
-        if key:
+        key = _norm(name)
+        if key and _norm(ident):
             candidates.setdefault(key, set()).add(str(ident))
-    return {
-        name: next(iter(ids)) for name, ids in candidates.items() if len(ids) == 1
-    }
+    return {name: next(iter(ids)) for name, ids in candidates.items() if len(ids) == 1}
 
 
 def _resolve_name(name: str, lookup: dict[str, str]) -> tuple[str | None, float]:
     """Resolve field/project names; POD identity uses stricter matcher rules."""
-    key = name.strip().casefold()
+    key = _norm(name)
     if key in lookup:
         return lookup[key], 0.9
-    close = difflib.get_close_matches(
-        key, list(lookup), n=1, cutoff=_FUZZY_CUTOFF
-    )
-    if close:
+    close = difflib.get_close_matches(key, list(lookup), n=2, cutoff=_FUZZY_CUTOFF)
+    if len(close) == 1:
         return lookup[close[0]], 0.75
     return None, 0.0
 
@@ -83,7 +80,9 @@ def _sqlite_name_lookup(
     return _unique_name_lookup([tuple(row) for row in rows])
 
 
-class _Resolvers:
+class RegistryResolvers:
+    """Reusable for the lifetime of one verified registry basis."""
+
     def __init__(self, sqlite_conn: sqlite3.Connection) -> None:
         self.pod_matcher = PodMatcher(sqlite_conn)
         # Canonical sources only: m_project owns project identity, and the raw API
@@ -107,7 +106,8 @@ class _Resolvers:
         if etype == "working_area":
             return _resolve_name(name, self.wks)
         if etype == "project":
-            return _resolve_name(name, self.projects)
+            ident = self.projects.get(_norm(name))
+            return (ident, 0.9) if ident else (None, 0.0)
         return None, 0.0
 
 
@@ -133,7 +133,12 @@ def resolve_extraction(
     before anything is resolved.
     """
     _validate_existing_v2_registry(sqlite_conn)
-    resolvers = _Resolvers(sqlite_conn)
+    return resolve_mentions(doc_id, extraction, RegistryResolvers(sqlite_conn))
+
+
+def resolve_mentions(
+    doc_id: str, extraction: ExtractionResult, resolvers: RegistryResolvers
+) -> ResolutionResult:
     result = ResolutionResult()
     resolved_mentions: dict[tuple[str, str], str] = {}
 
@@ -160,6 +165,7 @@ def resolve_extraction(
             )
         )
 
+    merged: dict[tuple, Claim] = {}
     for raw in extraction.claims:
         subject_type: str | None = raw.get("subject_type")
         subject_id: str | None = None
@@ -170,16 +176,39 @@ def resolve_extraction(
                 subject_id, _ = resolvers.resolve(subject_type, subject)
         if subject_id is None:
             subject_type = None
-        result.claims.append(
-            Claim(
-                doc_id=doc_id,
-                claim_type=raw["type"],
-                predicate=raw["predicate"],
-                value=raw["value"],
-                subject_type=subject_type,
-                subject_id=subject_id,
-                evidence=raw.get("evidence"),
-                confidence=0.7,
-            )
+        qualifiers = {
+            k: raw[k]
+            for k in ("unit", "time", "revision", "valid_from", "valid_to", "period")
+            if k in raw
+        }
+        if subject_id is None and subject:
+            qualifiers.update(subject=subject, subject_type=raw.get("subject_type"))
+        claim = Claim(
+            doc_id=doc_id,
+            claim_type=raw["type"],
+            predicate=raw["predicate"],
+            value=raw["value"],
+            subject_type=subject_type,
+            subject_id=subject_id,
+            evidence=raw.get("evidence"),
+            confidence=0.7,
+            locations=tuple(tuple(loc) for loc in raw.get("locations", ())),
+            qualifiers=json.dumps(qualifiers, sort_keys=True) if qualifiers else None,
         )
+        key = (
+            claim.claim_type,
+            subject_type,
+            subject_id,
+            claim.predicate,
+            json.dumps(claim.value, sort_keys=True),
+            claim.qualifiers,
+        )
+        if key in merged:
+            first = merged[key]
+            merged[key] = replace(
+                first, locations=tuple(sorted(set(first.locations + claim.locations)))
+            )
+        else:
+            merged[key] = claim
+    result.claims = list(merged.values())
     return result

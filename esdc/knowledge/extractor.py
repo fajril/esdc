@@ -110,6 +110,18 @@ def _clean_claims(raw: Any, valid_types: set[str]) -> list[dict[str, Any]]:
                 "predicate": predicate.strip(),
                 "value": item.get("value"),
                 "evidence": item.get("evidence"),
+                **{
+                    key: item[key]
+                    for key in (
+                        "unit",
+                        "time",
+                        "revision",
+                        "valid_from",
+                        "valid_to",
+                        "period",
+                    )
+                    if item.get(key) is not None
+                },
             }
         )
     return out
@@ -124,7 +136,11 @@ def _clean_unknowns(raw: Any) -> list[dict[str, str]]:
             continue
         kind = item.get("kind")
         name = item.get("name")
-        if kind in ("claim_type", "entity_type") and isinstance(name, str):
+        if (
+            kind in ("claim_type", "entity_type", "relation_type")
+            and isinstance(name, str)
+            and name.strip()
+        ):
             out.append(
                 {"kind": kind, "name": name.strip(), "why": str(item.get("why") or "")}
             )

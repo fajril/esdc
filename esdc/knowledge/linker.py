@@ -8,12 +8,15 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from dataclasses import field as data_field
 
 import duckdb
 
 from esdc.corpus.context import _as_list
 from esdc.corpus.pod_matcher import PodMatcher, _norm
+from esdc.knowledge.evidence import LINK_METHODS, iso_day, reconcile
+from esdc.knowledge.resolver import _unique_name_lookup
 from esdc.knowledge.store import Edge, KnowledgeStore
 from esdc.pod_registry.migrations import _validate_existing_v2_registry
 
@@ -24,6 +27,10 @@ logger = logging.getLogger(__name__)
 class LinkReport:
     edges_written: int = 0
     pod_document_added: int = 0
+    supports_added: int = 0
+    supports_removed: int = 0
+    support_changes: dict[str, dict[str, int]] = data_field(default_factory=dict)
+    unresolved: list[dict[str, str]] = data_field(default_factory=list)
 
 
 def _sqlite_has_table(conn: sqlite3.Connection, table: str) -> bool:
@@ -39,12 +46,12 @@ def _sqlite_has_table(conn: sqlite3.Connection, table: str) -> bool:
 def _v2_document_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     if not _sqlite_has_table(conn, "documents"):
         return []
-    available = {
-        str(row[1]) for row in conn.execute("PRAGMA table_info(documents)")
-    }
+    available = {str(row[1]) for row in conn.execute("PRAGMA table_info(documents)")}
     desired = (
         "doc_id",
         "doc_number",
+        "doc_date",
+        "project_name",
         "pod_name",
         "field_name",
         "wk_name",
@@ -67,16 +74,14 @@ def _canonical_names(conn: sqlite3.Connection, column: str) -> dict[str, str]:
             for name in _as_list(row[column])
             if name and str(name).strip()
         )
-    return {name.casefold(): name for name in names}
+    return _unique_name_lookup([(name, name) for name in names])
 
 
 def _v2_resource_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     table = "api_project_resources"
     if not _sqlite_has_table(conn, table):
         return []
-    available = {
-        str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')
-    }
+    available = {str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')}
     required = {"project_id", "report_year"}
     if not required <= available:
         return []
@@ -95,9 +100,40 @@ def _v2_resource_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     projection = ", ".join(f'"{name}"' for name in selected)
     return conn.execute(
         f'SELECT {projection} FROM "{table}" '
-        'ORDER BY project_id, CAST(report_year AS INTEGER) DESC, '
-        'project_name, project_remarks, field_name, wk_name'
+        "ORDER BY project_id, CAST(report_year AS INTEGER) DESC, "
+        "project_name, project_remarks, field_name, wk_name"
     ).fetchall()
+
+
+def _revision_edges(old, new, report: LinkReport) -> list[Edge]:
+    """A latest pointer attests only its endpoints and successor approval."""
+    approved = iso_day(new["approval_date"])
+    previous = iso_day(old["approval_date"])
+    ordered = bool(approved and previous and approved > previous)
+    if not ordered:
+        report.unresolved.append(
+            {"type": "revision", "id": str(old["pod_id"]), "reason": "order_unknown"}
+        )
+    properties = json.dumps(
+        {"revision_effect": "full_replacement", "source": "m_pod.superseded_by"},
+        sort_keys=True,
+    )
+    return [
+        Edge(
+            "pod",
+            str(new["pod_id"]),
+            relation,
+            "pod",
+            str(old["pod_id"]),
+            method="registry_current",
+            source="m_pod.superseded_by",
+            evidence_date=approved,
+            time_status="known" if ordered else "unknown",
+            valid_from=approved if ordered else None,
+            properties_json=properties,
+        )
+        for relation in ("REVISES", "SUPERSEDES")
+    ]
 
 
 def _run_v2_deterministic_linking(
@@ -126,33 +162,41 @@ def _run_v2_deterministic_linking(
 
     pod_rows = sqlite_conn.execute(
         "SELECT pod_id_seq, pod_id, pod_letter_num, pod_name, is_latest, "
-        "approval_date, superseded_by FROM m_pod "
-        "WHERE pod_id IS NOT NULL AND trim(pod_id) <> ''"
+        "approval_date, superseded_by FROM m_pod ORDER BY pod_id_seq"
     ).fetchall()
-    pod_by_seq = {int(row["pod_id_seq"]): str(row["pod_id"]) for row in pod_rows}
-    letter_candidates: dict[str, list[str]] = {}
+    pod_by_seq = {}
     for row in pod_rows:
-        if not bool(row["is_latest"]):
-            continue
-        letter = _norm(row["pod_letter_num"])
-        if letter:
-            letter_candidates.setdefault(letter, []).append(str(row["pod_id"]))
+        if _norm(row["pod_id"]):
+            pod_by_seq[int(row["pod_id_seq"])] = row
+        else:
+            report.unresolved.append(
+                {"type": "pod", "id": str(row["pod_id_seq"]), "reason": "unissued"}
+            )
 
+    project_rows = sqlite_conn.execute(
+        "SELECT project_name,project_id FROM m_project"
+    ).fetchall()
+    projects = _unique_name_lookup([(name, ident) for name, ident in project_rows])
+    project_ids = {str(ident) for _, ident in project_rows if _norm(ident)}
     fields = _canonical_names(sqlite_conn, "field_name")
     wks = _canonical_names(sqlite_conn, "wk_name")
-    latest_resources: dict[str, sqlite3.Row] = {}
+    latest_resources: dict[str, list[sqlite3.Row]] = {}
     for row in _v2_resource_rows(sqlite_conn):
-        latest_resources.setdefault(str(row["project_id"]), row)
+        project_id = str(row["project_id"])
+        if project_id in project_ids:
+            group = latest_resources.setdefault(project_id, [])
+            if not group or group[0]["report_year"] == row["report_year"]:
+                group.append(row)
 
+    dates = {}
     for doc in _v2_document_rows(sqlite_conn):
         doc_columns = set(doc.keys())
         doc_id = str(doc["doc_id"])
+        dates[doc_id] = doc["doc_date"] if "doc_date" in doc_columns else None
         pod_id, method = matcher.resolve_exact(
             doc_number=doc["doc_number"] if "doc_number" in doc_columns else None,
             pod_names=(
-                _as_list(doc["pod_name"])
-                if "pod_name" in doc_columns
-                else None
+                _as_list(doc["pod_name"]) if "pod_name" in doc_columns else None
             ),
         )
         if pod_id is not None:
@@ -161,6 +205,22 @@ def _run_v2_deterministic_linking(
                 if method == "letter_num_exact"
                 else f"pod_name={doc['pod_name']}"
             )
+            if method == "letter_num_exact" and "pod_name" in doc_columns:
+                name_match, _ = matcher.resolve_exact(
+                    pod_names=_as_list(doc["pod_name"])
+                )
+                if name_match == pod_id:
+                    edges.append(
+                        Edge(
+                            "document",
+                            doc_id,
+                            "ABOUT_POD",
+                            "pod",
+                            pod_id,
+                            method="pod_name_exact_unique",
+                            evidence=f"pod_name={doc['pod_name']}",
+                        )
+                    )
             edges.append(
                 Edge(
                     "document",
@@ -173,14 +233,19 @@ def _run_v2_deterministic_linking(
                     evidence=evidence,
                 )
             )
+        elif method or ("pod_name" in doc_columns and _as_list(doc["pod_name"])):
+            report.unresolved.append(
+                {"type": "pod", "id": doc_id, "reason": method or "no_current_match"}
+            )
         for col, rel, dst_type, canon in (
+            ("project_name", "ABOUT_PROJECT", "project", projects),
             ("field_name", "ABOUT_FIELD", "field", fields),
             ("wk_name", "ABOUT_WK", "working_area", wks),
         ):
             if col not in doc_columns:
                 continue
             for name in _as_list(doc[col]):
-                canonical = canon.get(str(name).strip().casefold())
+                canonical = canon.get(_norm(name))
                 if canonical:
                     edges.append(
                         Edge(
@@ -191,16 +256,33 @@ def _run_v2_deterministic_linking(
                             canonical,
                             confidence=1.0,
                             method="metadata_exact_current",
+                            evidence=f"{col}={name}",
                         )
+                    )
+                elif _norm(name):
+                    report.unresolved.append(
+                        {
+                            "type": dst_type,
+                            "id": doc_id,
+                            "reason": "unknown_or_ambiguous",
+                        }
                     )
 
     # Existing pod_document rows are retained as verified explicit links.
     if _sqlite_has_table(sqlite_conn, "pod_document"):
         for row in sqlite_conn.execute(
             "SELECT pd.doc_id, m.pod_id FROM pod_document pd "
-            "JOIN m_pod m ON m.pod_id_seq=pd.pod_id_seq "
-            "WHERE m.pod_id IS NOT NULL AND trim(m.pod_id) <> ''"
+            "LEFT JOIN m_pod m ON m.pod_id_seq=pd.pod_id_seq "
         ).fetchall():
+            if not _norm(row["pod_id"]) or row["doc_id"] not in dates:
+                report.unresolved.append(
+                    {
+                        "type": "pod_document",
+                        "id": str(row["doc_id"]),
+                        "reason": "missing_endpoint",
+                    }
+                )
+                continue
             edges.append(
                 Edge(
                     "document",
@@ -217,9 +299,17 @@ def _run_v2_deterministic_linking(
     if _sqlite_has_table(sqlite_conn, "pod_project"):
         for row in sqlite_conn.execute(
             "SELECT m.pod_id, pp.project_id FROM pod_project pp "
-            "JOIN m_pod m ON m.pod_id_seq=pp.pod_id_seq "
-            "WHERE m.pod_id IS NOT NULL AND trim(m.pod_id) <> ''"
+            "LEFT JOIN m_pod m ON m.pod_id_seq=pp.pod_id_seq "
         ).fetchall():
+            if not _norm(row["pod_id"]) or str(row["project_id"]) not in project_ids:
+                report.unresolved.append(
+                    {
+                        "type": "pod_project",
+                        "id": str(row["project_id"]),
+                        "reason": "missing_endpoint",
+                    }
+                )
+                continue
             edges.append(
                 Edge(
                     "pod",
@@ -229,93 +319,85 @@ def _run_v2_deterministic_linking(
                     str(row["project_id"]),
                     confidence=1.0,
                     method="registry_current",
+                    source="pod_project",
                 )
             )
 
-    sqlite_conn.execute(
-        "DELETE FROM kg_edge WHERE method='registry_current' "
-        "AND rel IN ('REVISES','SUPERSEDES')"
-    )
     for old in pod_rows:
         new_seq = old["superseded_by"]
-        if new_seq is None or int(new_seq) not in pod_by_seq:
+        if new_seq is None:
             continue
-        new = next(row for row in pod_rows if int(row["pod_id_seq"]) == int(new_seq))
-        properties = json.dumps(
-            {"revision_effect": "full_replacement", "source": "m_pod.superseded_by"},
-            sort_keys=True,
-        )
-        edges.append(
-            Edge(
-                "pod",
-                str(new["pod_id"]),
-                "REVISES",
-                "pod",
-                str(old["pod_id"]),
-                confidence=1.0,
-                method="registry_current",
-                valid_from=str(new["approval_date"]),
-                properties_json=properties,
+        if int(new_seq) not in pod_by_seq or not _norm(old["pod_id"]):
+            report.unresolved.append(
+                {
+                    "type": "revision",
+                    "id": str(old["pod_id_seq"]),
+                    "reason": "unissued_endpoint",
+                }
             )
-        )
-        edges.append(
-            Edge(
-                "pod",
-                str(new["pod_id"]),
-                "SUPERSEDES",
-                "pod",
-                str(old["pod_id"]),
-                confidence=1.0,
-                method="registry_current",
-                valid_from=str(new["approval_date"]),
-                properties_json=properties,
-            )
-        )
+            continue
+        edges.extend(_revision_edges(old, pod_by_seq[int(new_seq)], report))
 
-    for project_id, row in latest_resources.items():
+    for row in (r for group in latest_resources.values() for r in group):
+        project_id = str(row["project_id"])
         resource_columns = set(row.keys())
         field_names = (
-            _as_list(row["field_name"])
-            if "field_name" in resource_columns
-            else []
+            _as_list(row["field_name"]) if "field_name" in resource_columns else []
         )
-        wk_names = (
-            _as_list(row["wk_name"]) if "wk_name" in resource_columns else []
-        )
-        field_names_canonical = set(fields.values())
-        wk_names_canonical = set(wks.values())
-        field = next(
-            (
-                fields.get(name.strip().casefold())
-                for name in field_names
-                if name.strip() in field_names_canonical
-            ),
-            None,
-        )
-        wk = next(
-            (
-                wks.get(name.strip().casefold())
-                for name in wk_names
-                if name.strip() in wk_names_canonical
-            ),
-            None,
-        )
-        if field:
+        wk_names = _as_list(row["wk_name"]) if "wk_name" in resource_columns else []
+        source = f"api_project_resources:{project_id}:{row['report_year']}"
+        areas = {wks[_norm(name)] for name in wk_names if _norm(name) in wks}
+        for name in field_names:
+            field = fields.get(_norm(name))
+            if not field:
+                continue
             edges.append(
                 Edge(
-                    "project", project_id, "IN_FIELD", "field", field,
-                    confidence=1.0, method="registry_current"
+                    "project",
+                    project_id,
+                    "IN_FIELD",
+                    "field",
+                    field,
+                    confidence=1.0,
+                    method="registry_current",
+                    source=source,
                 )
             )
-        if field and wk:
-            edges.append(
-                Edge(
-                    "field", field, "IN_WK", "working_area", wk,
-                    confidence=1.0, method="registry_current"
+            if len(areas) == 1:
+                edges.append(
+                    Edge(
+                        "field",
+                        field,
+                        "IN_WK",
+                        "working_area",
+                        next(iter(areas)),
+                        confidence=1.0,
+                        method="registry_current",
+                        source=source,
+                    )
                 )
-            )
+            elif areas:
+                report.unresolved.append(
+                    {"type": "working_area", "id": project_id, "reason": "ambiguous"}
+                )
 
-    report.edges_written = store.upsert_edges(edges, commit=commit) if edges else 0
+    edges = [
+        replace(
+            edge,
+            evidence_date=dates.get(edge.src_id),
+            source="pod_document"
+            if edge.method == "pod_document_explicit"
+            else "documents",
+        )
+        if edge.src_type == "document"
+        else edge
+        for edge in edges
+    ]
+    store.begin_change()
+    report.supports_added, report.supports_removed = reconcile(
+        sqlite_conn, edges, methods=LINK_METHODS, changes=report.support_changes
+    )
+    report.edges_written = len(edges)
     if commit:
         sqlite_conn.commit()
     return report
@@ -323,7 +405,7 @@ def _run_v2_deterministic_linking(
 
 def run_deterministic_linking(
     sqlite_conn: sqlite3.Connection,
-    duck_conn: duckdb.DuckDBPyConnection,
+    duck_conn: duckdb.DuckDBPyConnection | None,
     store: KnowledgeStore,
     *,
     commit: bool = True,
@@ -338,7 +420,15 @@ def run_deterministic_linking(
     repaired here.
     """
     _validate_existing_v2_registry(sqlite_conn)
-    report = _run_v2_deterministic_linking(sqlite_conn, store, commit=commit)
+    owned = not sqlite_conn.in_transaction
+    if owned:
+        sqlite_conn.execute("BEGIN IMMEDIATE")
+    try:
+        report = _run_v2_deterministic_linking(sqlite_conn, store, commit=commit)
+    except BaseException:
+        if owned:
+            sqlite_conn.rollback()
+        raise
     logger.info(
         "[Learn] deterministic_linking | edges=%d pod_document_added=%d",
         report.edges_written,

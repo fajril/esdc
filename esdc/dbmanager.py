@@ -208,6 +208,9 @@ def _attach_read_only(conn: duckdb.DuckDBPyConnection, path: str) -> None:
     conn.execute(f'USE "{catalog}"')
     conn.execute("SET autoinstall_known_extensions=false")
     conn.execute("SET autoload_known_extensions=false")
+    # Dependency checks for USING and NATURAL joins need the unoptimized
+    # logical plan. The isolated connection cannot change settings later.
+    conn.execute("SET explain_output='all'")
     conn.execute("SET enable_external_access=false")
     conn.execute("SET lock_configuration=true")
 

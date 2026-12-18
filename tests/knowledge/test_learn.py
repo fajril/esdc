@@ -33,7 +33,9 @@ EXTRACTION = {
 def _llm(prompt: str) -> str:
     if "case file" in prompt:
         return "## Approval & Revisions\nstub dossier"
-    return json.dumps(EXTRACTION)
+    quote = prompt.split("Document markdown:\n---\n")[1].splitlines()[-2]
+    claim = {**EXTRACTION["claims"][0], "evidence": quote}
+    return json.dumps({**EXTRACTION, "claims": [claim]})
 
 
 def test_full_run_processes_all_docs_and_builds_dossiers(sqlite_conn, duck_conn):

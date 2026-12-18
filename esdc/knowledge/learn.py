@@ -1,42 +1,33 @@
-"""`esdc corpus learn` orchestrator: eager knowledge reconstruction.
-
-Phases:
-1. Deterministic linking (registries, letter numbers, metadata) — no LLM.
-2. Guideline-driven LLM extraction per new/changed document.
-3. Registry-backed resolution of extracted mentions into edges/claims.
-4. Dossier synthesis per POD, cached by source hash.
-
-Incremental: per-doc learn_state hash = sha256(file_hash + guideline hash),
-so both document changes and guideline edits retrigger exactly the right
-work. Everything is precomputed here; chat serving never calls an LLM
-for knowledge.
-"""
+"""Stage section extractions, publish complete snapshots, then refresh dossiers."""
 
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import sqlite3
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import duckdb
 
+from esdc.configs import Config
 from esdc.console import console
 from esdc.data_cache import bump_data_revision
+from esdc.knowledge import generation
 from esdc.knowledge.dossier import ensure_dossier_table, generate_pod_dossier
 from esdc.knowledge.extractor import extract_knowledge
 from esdc.knowledge.freshness import (
+    BasisGuard,
     compute_knowledge_basis,
     invalidate_knowledge_after_dependency_change,
     knowledge_freshness,
-    mark_knowledge_current,
 )
 from esdc.knowledge.guideline import load_guideline
-from esdc.knowledge.linker import run_deterministic_linking
-from esdc.knowledge.resolver import resolve_extraction
+from esdc.knowledge.resolver import RegistryResolvers, resolve_mentions
+from esdc.knowledge.sections import extract_document
 from esdc.knowledge.store import KnowledgeStore
 from esdc.pod_registry.migrations import _validate_existing_v2_registry
 
@@ -57,6 +48,9 @@ class LearnReport:
     dossiers_skipped: int = 0
     proposals_pending: int = 0
     dry_run: bool = False
+    projection_error: str | None = None
+    unresolved: list[dict[str, str]] = field(default_factory=list)
+    claims_rejected: int = 0
 
 
 def _doc_source_hash(file_hash: str, guideline_hash: str) -> str:
@@ -135,13 +129,34 @@ def run_learn(
         _validate_existing_v2_registry(sqlite_conn)
         # Only now is the disposable cache acquired, for a run that can write.
         if duck_conn is None and not dry_run:
-            from esdc.configs import Config
             from esdc.dbmanager import get_duckdb_connection
 
             duck_conn = get_duckdb_connection(Config.get_db_file(), read_only=False)
             close_duck = True
         guideline = load_guideline()
-        store = KnowledgeStore(sqlite_conn, allow_stale=True)
+        store = KnowledgeStore(sqlite_conn, allow_stale=True, revision_managed=True)
+        enabled = Config.get_iris_config()["section_learning"]
+        corpus_cfg = Config.get_corpus_config()
+        provider_cfg = (
+            (Config.get_provider_config() or {})
+            if llm_caller is None and not dry_run
+            else {}
+        )
+        context_tokens = int(
+            provider_cfg.get("num_ctx") or corpus_cfg.get("num_ctx") or 16384
+        )
+        output_tokens = int(corpus_cfg.get("extract_max_tokens") or 8192)
+        model_key = json.dumps(
+            [
+                provider
+                or provider_cfg.get("name")
+                or provider_cfg.get("provider_type"),
+                model or provider_cfg.get("model"),
+                context_tokens,
+                output_tokens,
+                enabled,
+            ]
+        )
         if not dry_run:
             store.ensure_tables()
 
@@ -149,10 +164,13 @@ def run_learn(
             # Basis, document text, and per-document cache markers must share a
             # single SQLite snapshot. A WAL writer can otherwise change text
             # between the basis calculation and the document read.
+            guard = BasisGuard(sqlite_conn, guideline.content_hash, enabled)
             sqlite_conn.execute("BEGIN")
             try:
                 current_freshness = knowledge_freshness(sqlite_conn)
                 run_basis = current_freshness.basis_sha256
+                if run_basis is None:
+                    raise RuntimeError("knowledge basis unavailable during setup")
                 basis_changed = bool(
                     current_freshness.stored_basis_sha256
                     != current_freshness.basis_sha256
@@ -180,21 +198,52 @@ def run_learn(
                     if documents_exists
                     else []
                 )
-                pending: list[sqlite3.Row] = []
-                docs_skipped = 0
-                for doc in docs:
-                    src_hash = _doc_source_hash(
-                        doc["file_hash"], guideline.content_hash
+                state = None
+                if sqlite_conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' "
+                    "AND name='learn_generation'"
+                ).fetchone():
+                    state = sqlite_conn.execute(
+                        "SELECT active,candidate,basis,model_key "
+                        "FROM learn_generation WHERE singleton_id=1"
+                    ).fetchone()
+                complete = bool(
+                    current_freshness.fresh
+                    and state
+                    and state[0]
+                    and not state[1]
+                    and state[2] == run_basis
+                    and state[3] == model_key
+                    and not force
+                    and learn_state_exists
+                    and all(
+                        not store.needs_learn(
+                            d["doc_id"],
+                            _doc_source_hash(d["file_hash"], guideline.content_hash),
+                            run_basis,
+                        )
+                        for d in docs
                     )
-                    if (
-                        force
-                        or basis_changed
-                        or not learn_state_exists
-                        or store.needs_learn(doc["doc_id"], src_hash, run_basis)
-                    ):
-                        pending.append(doc)
-                    else:
-                        docs_skipped += 1
+                )
+                staged = set()
+                if (
+                    state
+                    and state[1]
+                    and state[2] == run_basis
+                    and state[3] == model_key
+                    and not force
+                ):
+                    staged = {
+                        r[0]
+                        for r in sqlite_conn.execute(
+                            "SELECT doc_id FROM learn_candidate_doc WHERE generation=?",
+                            (state[1],),
+                        )
+                    }
+                pending = (
+                    [] if complete else [d for d in docs if d["doc_id"] not in staged]
+                )
+                docs_skipped = len(docs) - len(pending)
                 sqlite_conn.commit()
                 return (
                     current_freshness,
@@ -203,8 +252,10 @@ def run_learn(
                     docs,
                     pending,
                     docs_skipped,
+                    complete,
+                    guard,
                 )
-            except Exception:
+            except BaseException:
                 sqlite_conn.rollback()
                 raise
 
@@ -215,8 +266,11 @@ def run_learn(
             docs,
             pending,
             docs_skipped,
+            complete,
+            guard,
         ) = capture_inputs()
-        if not dry_run and (basis_changed or force):
+        candidate = None
+        if not dry_run and not complete:
             # Confirm the captured inputs are still current before clearing
             # derived state. Retry the short read snapshot if a writer won
             # the gap after it was released; no lock spans provider work.
@@ -232,14 +286,30 @@ def run_learn(
                             docs,
                             pending,
                             docs_skipped,
+                            complete,
+                            guard,
                         ) = capture_inputs()
+                        if complete:
+                            break
                         continue
-                    invalidate_knowledge_after_dependency_change(
-                        sqlite_conn, actor="corpus:learn", force=True
+                    if basis_changed:
+                        invalidate_knowledge_after_dependency_change(
+                            sqlite_conn, actor="corpus:learn", force=True
+                        )
+                    if (
+                        load_guideline().content_hash != guideline.content_hash
+                        or Config.get_iris_config()["section_learning"] != enabled
+                    ):
+                        raise RuntimeError(
+                            "learning configuration changed during setup"
+                        )
+                    candidate = generation.start(
+                        sqlite_conn, run_basis, model_key, force
                     )
+                    guard.staged()
                     sqlite_conn.commit()
                     break
-                except Exception:
+                except BaseException:
                     sqlite_conn.rollback()
                     raise
             else:
@@ -258,31 +328,38 @@ def run_learn(
         if duck_conn is None:
             raise RuntimeError("DuckDB connection is required for corpus learn")
 
-        # Phase 1: deterministic
-        with _status(progress, "linking deterministic edges"):
-            sqlite_conn.execute("BEGIN IMMEDIATE")
+        def check() -> None:
+            nonlocal dependencies_changed
+            if candidate is None:
+                raise RuntimeError("no active learning candidate")
+            if dependencies_changed:
+                raise RuntimeError("knowledge inputs changed during this run")
             try:
-                link_report = run_deterministic_linking(
-                    sqlite_conn, duck_conn, store, commit=False
-                )
-                sqlite_conn.commit()
-            except Exception:
-                sqlite_conn.rollback()
+                generation.check_candidate(sqlite_conn, candidate, run_basis, guard)
+            except RuntimeError:
+                dependencies_changed = True
                 raise
-        report.edges_written += link_report.edges_written
-        report.pod_document_added = link_report.pod_document_added
 
+        def guarded_call(prompt: str) -> str:
+            check()
+            if extraction_caller is None:
+                raise RuntimeError("extraction caller was not initialized")
+            try:
+                result = extraction_caller(prompt)
+            finally:
+                if sqlite_conn.in_transaction:
+                    sqlite_conn.rollback()
+                    raise RuntimeError("provider left an open SQLite transaction")
+            check()
+            return result
+
+        dependencies_changed = False
         extraction_caller: Callable[[str], str] | None = llm_caller
         dossier_caller: Callable[[str], str] | None = llm_caller
 
-        def open_default_callers() -> tuple[
-            Callable[[str], str], Callable[[str], str]
-        ]:
+        def open_default_callers() -> tuple[Callable[[str], str], Callable[[str], str]]:
             nonlocal extraction_caller, dossier_caller, provider, model
             if extraction_caller is None or dossier_caller is None:
-                from esdc.configs import Config
-
-                corpus_cfg = Config.get_corpus_config()
                 extraction_caller, provider, model = _open_default_llm(
                     max_output_tokens=(
                         int(corpus_cfg.get("extract_max_tokens") or 0) or None
@@ -298,6 +375,7 @@ def run_learn(
         from esdc.corpus.pipeline import _progress_with_status
 
         handle = None
+        resolvers = None
         with ExitStack() as stack:
             if progress and pending:
                 handle = stack.enter_context(
@@ -310,61 +388,58 @@ def run_learn(
                     handle.file(doc_id)
                 src_hash = _doc_source_hash(doc["file_hash"], guideline.content_hash)
                 try:
-                    doc_basis = compute_knowledge_basis(sqlite_conn)
-                    if doc_basis != run_basis:
-                        raise RuntimeError(
-                            "knowledge dependencies changed before learning; "
-                            "discarded the stale document snapshot"
-                        )
-                    meta = {
-                        "doc_id": doc_id,
-                        "doc_type": doc["doc_type"],
-                        "doc_date": doc["doc_date"],
-                        "subject": doc["subject"],
-                    }
+                    check()
                     if extraction_caller is None:
                         extraction_caller, _ = open_default_callers()
-                    extraction = extract_knowledge(
-                        doc["markdown"] or "", meta, guideline, extraction_caller
+                    extraction, rejected = extract_document(
+                        sqlite_conn,
+                        doc,
+                        guideline,
+                        guarded_call,
+                        extract_knowledge,
+                        model_key,
+                        enabled,
+                        context_tokens,
+                        output_tokens,
+                        check,
+                        guard.staged,
                     )
-                    sqlite_conn.execute("BEGIN IMMEDIATE")
-                    if compute_knowledge_basis(sqlite_conn) != doc_basis:
-                        sqlite_conn.rollback()
-                        raise RuntimeError(
-                            "knowledge dependencies changed while learning; "
-                            "discarded the in-flight extraction"
-                        )
-                    try:
-                        resolution = resolve_extraction(
-                            doc_id, extraction, sqlite_conn, duck_conn
-                        )
-                        # Replace only this document's LLM edges; deterministic
-                        # exact links remain part of the same result transaction.
-                        store.delete_doc_edges(
-                            doc_id, method="llm_extracted", commit=False
-                        )
-                        if resolution.edges:
-                            store.upsert_edges(resolution.edges, commit=False)
-                        store.replace_claims(
-                            doc_id, resolution.claims, commit=False
-                        )
-                        for unknown in extraction.unknown_types:
-                            store.bump_proposal(
-                                unknown["kind"], unknown["name"], doc_id, commit=False
-                            )
-                        store.mark_learned(
+                    with generation.write(sqlite_conn):
+                        check()
+                        assert candidate is not None  # Guaranteed by check().
+                        if resolvers is None:
+                            resolvers = RegistryResolvers(sqlite_conn)
+                        resolution = resolve_mentions(doc_id, extraction, resolvers)
+                        payload = {
+                            "source_hash": src_hash,
+                            "edges": [
+                                asdict(
+                                    replace(
+                                        e,
+                                        evidence_date=doc["doc_date"],
+                                        source="documents",
+                                    )
+                                )
+                                for e in resolution.edges
+                            ],
+                            "claims": [asdict(c) for c in resolution.claims],
+                            "proposals": extraction.unknown_types,
+                        }
+                        generation.stage(
+                            sqlite_conn,
+                            store,
+                            candidate,
+                            run_basis,
                             doc_id,
-                            src_hash,
-                            basis_sha256=doc_basis,
-                            commit=False,
+                            payload,
+                            current_freshness.fresh,
                         )
-                        sqlite_conn.commit()
-                    except Exception:
-                        sqlite_conn.rollback()
-                        raise
+                        guard.staged()
+                    report.claims_rejected += rejected
                     report.edges_written += len(resolution.edges)
                     report.claims_written += len(resolution.claims)
                     report.unresolved_mentions += len(resolution.unresolved)
+                    report.unresolved.extend(resolution.unresolved)
                     report.docs_processed += 1
                 except Exception as e:  # noqa: BLE001 - one bad doc must not stop learn
                     logger.error("[Learn] doc_failed | doc_id=%s error=%s", doc_id, e)
@@ -372,15 +447,34 @@ def run_learn(
                 if handle is not None:
                     handle.advance()
 
-        # Phase 4: dossiers for every POD with at least one document link
+        if candidate is not None and limit is None and not report.docs_failed:
+            with _status(progress, "publishing knowledge"):
+                link_report = generation.publish(
+                    sqlite_conn,
+                    duck_conn,
+                    store,
+                    candidate,
+                    run_basis,
+                    {doc["doc_id"] for doc in docs},
+                )
+                report.edges_written += link_report.edges_written
+                report.unresolved.extend(link_report.unresolved)
+                report.pod_document_added = link_report.pod_document_added
+                complete = True
+
+        # Dossier calls are permitted only for a complete, current snapshot.
         ensure_dossier_table(duck_conn)
-        pod_ids = [
-            r[0]
-            for r in sqlite_conn.execute(
-                "SELECT DISTINCT dst_id FROM kg_edge "
-                "WHERE rel = 'ABOUT_POD' ORDER BY dst_id"
-            ).fetchall()
-        ]
+        pod_ids = (
+            [
+                r[0]
+                for r in sqlite_conn.execute(
+                    "SELECT DISTINCT dst_id FROM kg_edge "
+                    "WHERE rel = 'ABOUT_POD' ORDER BY dst_id"
+                ).fetchall()
+            ]
+            if complete and limit is None and knowledge_freshness(sqlite_conn).fresh
+            else []
+        )
         if pod_ids and dossier_caller is None:
             _, dossier_caller = open_default_callers()
         handle = None
@@ -390,6 +484,8 @@ def run_learn(
                     _progress_with_status("dossiers", len(pod_ids), "pods")
                 )
             for pod_id in pod_ids:
+                if not guard.matches(run_basis):
+                    break
                 if dossier_caller is None:
                     raise RuntimeError("dossier caller was not initialized")
                 if handle is not None:
@@ -404,6 +500,8 @@ def run_learn(
                     provider=provider,
                     model=model,
                     force=force,
+                    guard=guard,
+                    run_basis=run_basis,
                 )
                 if status == "built":
                     report.dossiers_built += 1
@@ -413,17 +511,6 @@ def run_learn(
                     handle.advance()
 
         report.proposals_pending = len(store.pending_proposals())
-
-        if limit is None and report.docs_failed == 0 and run_basis is not None:
-            sqlite_conn.execute("BEGIN IMMEDIATE")
-            try:
-                if not mark_knowledge_current(sqlite_conn, run_basis):
-                    sqlite_conn.rollback()
-                else:
-                    sqlite_conn.commit()
-            except Exception:
-                sqlite_conn.rollback()
-                raise
 
         # insert_document no longer writes the mirror row (Task 7), so the
         # mirror is only correct once the batch ends with a refresh. There
@@ -456,14 +543,16 @@ def run_learn(
                 try:
                     refresh_all(duck_conn, sqlite_path)
                 except Exception as e:
+                    report.projection_error = str(e) or type(e).__name__
                     logger.warning(
                         "[Learn] mirror_refresh_failed | error=%s -- run "
                         "`esdc corpus sync` to converge",
                         e,
                     )
 
-        with _status(progress, "checkpointing"):
-            duck_conn.execute("CHECKPOINT")
+        if report.projection_error is None:
+            with _status(progress, "checkpointing"):
+                duck_conn.execute("CHECKPOINT")
 
         if close_duck:
             try:
