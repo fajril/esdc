@@ -9,6 +9,8 @@
 3. If the user asks for current project, field, or WK records, use SQL only
    after the knowledge lookup and keep the database facts separate.
 4. Report uncertainty or missing retrieval evidence instead of filling gaps.
+5. Check the exact code and source row. Separate definitions, reachability,
+   document requirements and historical RE5 checks. Preserve unknown flags.
 
 ## Evidence boundary
 

@@ -113,7 +113,10 @@ def test_run_agent_stream_is_deleted():
 
 
 @pytest.mark.asyncio
-async def test_message_complete_with_display_name_tool_call_emits_sql(monkeypatch):
+@pytest.mark.parametrize("name", ["SQL Executor", "sql_executor"])
+async def test_message_complete_with_display_name_tool_call_emits_sql(
+    monkeypatch, name
+):
     """Tools register with display names, not python names.
 
     e.g. 'SQL Executor', not 'execute_sql'. The adapter must match on the
@@ -122,9 +125,7 @@ async def test_message_complete_with_display_name_tool_call_emits_sql(monkeypatc
     app = _make_app()
     ai = AIMessage(
         content="",
-        tool_calls=[
-            {"name": "SQL Executor", "args": {"query": "SELECT 2"}, "id": "tc9"}
-        ],
+        tool_calls=[{"name": name, "args": {"query": "SELECT 2"}, "id": "tc9"}],
     )
     chunks = await _collect(
         app,
@@ -148,3 +149,43 @@ async def test_message_complete_with_display_name_tool_call_emits_sql(monkeypatc
             "sql": "SELECT 2",
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_document_labels_only_cover_text_received_by_model(monkeypatch):
+    from esdc.chat.app import ChatMessage
+
+    app = _make_app()
+    visible = {"doc_id": "d1", "start_page": 2, "quote_sha256": "a"}
+    read = {
+        "type": "tool_result",
+        "tool_name": "Read Document Pages",
+        "tool_call_id": "read1",
+        "sources": [visible, dict(visible, start_page=3)],
+        "model_sources": [visible],
+    }
+    answer = AIMessage(content="Komitmen: 9 sumur.")
+    chunks = await _collect(
+        app,
+        monkeypatch,
+        [
+            read,
+            {**read, "tool_call_id": "read2"},
+            {
+                **read,
+                "tool_call_id": "read3",
+                "evidence_status": "stale",
+                "model_sources": [dict(visible, doc_id="stale")],
+            },
+            {"type": "token", "content": answer.text},
+            {"type": "message_complete", "ai_message": answer},
+        ],
+    )
+    app._streaming_message = ChatMessage("ai", "")
+    for chunk in chunks:
+        if chunk["type"] in {"token", "message"}:
+            app._handle_stream_chunk(chunk)
+    assert app._accumulated_content == (
+        "Komitmen: 9 sumur.\n\nDokumen yang dibaca: `[d1 · hlm. 2]`"
+    )
+    assert chunks[-1]["messages"][-1].text == "Komitmen: 9 sumur."

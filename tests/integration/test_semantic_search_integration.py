@@ -1,71 +1,51 @@
-"""Integration tests for semantic search with real Ollama."""
+"""Semantic search with a configured embedding service and a temporary index."""
 
 import os
+from contextlib import closing
 
 import pytest
 
 
 @pytest.mark.integration
 @pytest.mark.skipif(
-    not os.environ.get("ESDC_RUN_INTEGRATION"),
-    reason="writes embeddings into the real ~/.esdc DB — "
-    "set ESDC_RUN_INTEGRATION=1 to opt in",
+    os.environ.get("ESDC_RUN_INTEGRATION") != "1",
+    reason="set ESDC_RUN_INTEGRATION=1 to use the configured Embeddings task",
 )
-@pytest.mark.skipif(not pytest.importorskip("ollama"), reason="Ollama not installed")
-def test_end_to_end_semantic_search():
-    """End-to-end test with actual Ollama and database.
-
-    Requires (opt-in via ESDC_RUN_INTEGRATION=1):
-    - Ollama running with qwen3-embedding:0.6b model
-    - ESDC database with project_remarks data
-    """
+def test_end_to_end_semantic_search(tmp_path):
+    """Publish synthetic narratives, reopen read-only and verify both matches."""
     import duckdb
 
-    from esdc.configs import Config
-    from esdc.search.embedding_manager import EmbeddingManager
+    from esdc.db_security import _load_sql_script
     from esdc.search.semantic_resolver import SemanticResolver
 
-    # Check prerequisites
-    manager = EmbeddingManager(model="qwen3-embedding:0.6b")
-    if not manager.health_check():
-        pytest.skip("Ollama not available or model not loaded")
+    db_path = tmp_path / "semantic.duckdb"
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute(_load_sql_script("create_table_project_resources.sql"))
+        conn.execute("""
+            INSERT INTO project_resources
+                (project_id, report_year, field_name, project_remarks, groovy_report)
+            VALUES
+                ('P1', 2025, 'Alpha', 'Simulasi reservoir minyak kompleks.', NULL),
+                ('P2', 2025, 'Beta', NULL, 'Penggantian pipa gas karena korosi.')
+        """)
 
-    # Check if database has data
-    db_path = Config.get_db_file()
-    if not db_path.exists():
-        pytest.skip("Database not found")
+    with closing(SemanticResolver(db_path, read_only=False)) as writer:
+        assert writer.build_embeddings_table()
+        result = writer.generate_and_store_embeddings(batch_size=2)
+        assert result["status"] == "success", result
+        assert result["count"] == 2
 
-    conn = duckdb.connect(str(db_path), read_only=True)
-    result = conn.execute(
-        "SELECT COUNT(*) FROM project_resources WHERE project_remarks IS NOT NULL"
-    ).fetchone()
-    if result is None or result[0] == 0:
-        pytest.skip("No project_remarks data in database")
-    conn.close()
-
-    # Test 1: Generate embeddings
-    resolver = SemanticResolver()
-    resolver.build_embeddings_table()
-
-    result = resolver.generate_and_store_embeddings(batch_size=50)
-    assert result["status"] == "success"
-    assert result["count"] > 0
-    print(f"Generated {result['count']} embeddings")
-
-    # Test 2: Semantic search
-    search_result = resolver.search_by_text("proyek dengan reservoir kompleks", limit=3)
-    assert search_result["status"] == "success"
-    assert len(search_result["results"]) > 0
-
-    # Check that results have expected fields
-    for r in search_result["results"]:
-        assert "uuid" in r
-        assert "field_name" in r
-        assert "similarity" in r
-        assert 0 <= r["similarity"] <= 1
-
-    resolver.close()
-    print("✓ Integration test passed!")
+    with closing(SemanticResolver(db_path)) as reader:
+        for query, project, field in (
+            ("proyek dengan reservoir kompleks", "P1", "Alpha"),
+            ("korosi pada pipa gas", "P2", "Beta"),
+        ):
+            result = reader.search_by_text(query, limit=1)
+            assert result["status"] == "success", result
+            (hit,) = result["results"]
+            assert (hit["project_id"], hit["report_year"]) == (project, 2025)
+            assert hit["field_name"] == field
+            assert -1 <= hit["similarity"] <= 1
 
 
 @pytest.mark.integration

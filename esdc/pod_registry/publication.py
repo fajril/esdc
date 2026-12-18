@@ -437,19 +437,22 @@ def _create_table_from_sqlite(
         f'SELECT {projection} FROM "{table}" '
         f'ORDER BY {_order_clause(source, table, columns)}'
     )
-    placeholders = ", ".join("?" for _ in columns)
-    column_sql = ", ".join(f'"{column}"' for column in columns)
-    insert_sql = f'INSERT INTO "{table}" ({column_sql}) VALUES ({placeholders})'
+    # UNNEST expands equal-length columns side by side. Keep the same SQLite
+    # snapshot and type checks, but bind once per batch instead of once per row.
+    placeholders = ", ".join("unnest(?)" for _ in columns)
+    insert_sql = f'INSERT INTO "{table}" ({projection}) SELECT {placeholders}'
     count = 0
     while batch := cursor.fetchmany(2048):
-        typed_rows = [
-            tuple(
-                _typed_value(value, logical_types.get(column))
-                for column, value in zip(columns, row, strict=True)
-            )
-            for row in batch
-        ]
-        target.executemany(insert_sql, typed_rows)
+        values = []
+        for column, raw in zip(columns, zip(*batch, strict=True), strict=True):
+            logical = logical_types.get(column)
+            typed = [_typed_value(value, logical) for value in raw]
+            if logical == "decimal":
+                # Avoid inferring a common floating-point list type for
+                # different scales. The destination DECIMAL supplies the scale.
+                typed = [str(v) if v is not None else None for v in typed]
+            values.append(typed)
+        target.execute(insert_sql, values)
         count += len(batch)
     return count
 

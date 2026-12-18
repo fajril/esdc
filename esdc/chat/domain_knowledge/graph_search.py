@@ -5,14 +5,17 @@ from __future__ import annotations
 import logging
 import math
 import re
+import sqlite3
 import threading
+import unicodedata
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from heapq import nsmallest
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
-import ladybug as lb
+if TYPE_CHECKING:
+    import ladybug as lb
 
 logger = logging.getLogger(__name__)
 
@@ -150,3 +153,87 @@ class GraphSearch:
                 self._offline[table] = _BM25(index, cast(Iterable[list[Any]], result))
             offline = self._offline[table]
         return offline.find(terms, top_k)
+
+
+def normalize_alias(text: str) -> str:
+    return " ".join(_WORD.findall(unicodedata.normalize("NFKC", text).casefold()))
+
+
+def query_alias(text: str) -> str:
+    """Never promote a truncated prefix to an exact name."""
+    return normalize_alias(text) if len(text) <= _MAX_QUERY_CHARS else ""
+
+
+class SQLiteSearch:
+    """Local, per-type FTS5 with the same offline fallback as GraphSearch."""
+
+    def __init__(self, conn: sqlite3.Connection, indexes: Mapping[str, SearchIndex]):
+        self.conn = conn
+        self.indexes = indexes
+        self.offline: dict[str, _BM25] = {}
+
+    def add(self, table: str, nodes: list[tuple[str, str, str]]) -> None:
+        # Table names come exclusively from the validated schema.
+        try:
+            self.conn.execute(
+                f"CREATE VIRTUAL TABLE ft_{table} USING fts5(id UNINDEXED, name)"
+            )
+            self.conn.executemany(
+                f"INSERT INTO ft_{table} VALUES (?,?)",
+                ((key, name) for key, name, _ in nodes),
+            )
+        except sqlite3.DatabaseError:
+            self._fallback(table)
+
+    def _fallback(self, table: str) -> None:
+        index = self.indexes[table]
+        columns = "id" if len(index.columns) == 1 else "id,name"
+        rows = self.conn.execute(f"SELECT {columns} FROM nodes WHERE label=?", (table,))
+        self.offline[table] = _BM25(index, (list(row) for row in rows))
+
+    def find(self, table: str, text: str, top_k: int) -> list[dict[str, Any]]:
+        index = self.indexes[table]
+        # SQLite text bindings require valid UTF-8; malformed input should
+        # still allow a literal word search as it does in the offline index.
+        text = text.encode("utf-8", "replace").decode("utf-8")
+        alias = query_alias(text)
+        words = alias or normalize_alias(text[:_MAX_QUERY_CHARS])
+        terms = list(dict.fromkeys(words.split()))[:_MAX_TERMS]
+        hits: dict[str, dict[str, Any]] = {}
+        for column, value, tier in (("id", text.strip(), 0), ("alias", alias, 1)):
+            if not value or len(hits) >= top_k:
+                continue
+            for key, name in self.conn.execute(
+                f"SELECT id,name FROM nodes WHERE label=? AND {column}=? "
+                "ORDER BY id LIMIT ?",
+                (table, value, top_k),
+            ):
+                hits.setdefault(
+                    key,
+                    {
+                        index.key: key,
+                        index.extra[0]: name,
+                        "score": 2.0 - tier,
+                        "_tier": tier,
+                    },
+                )
+        if terms and len(hits) < top_k:
+            if table not in self.offline:
+                try:
+                    query = " OR ".join(f'"{term}"' for term in terms)
+                    rows = self.conn.execute(
+                        f"SELECT id,name,-rank FROM ft_{table} "
+                        f"WHERE ft_{table} MATCH ? "
+                        "ORDER BY rank,id LIMIT ?",
+                        (query, top_k),
+                    )
+                    for key, name, score in rows:
+                        hits.setdefault(
+                            key, {index.key: key, index.extra[0]: name, "score": score}
+                        )
+                except sqlite3.OperationalError:
+                    self._fallback(table)
+            if table in self.offline:
+                for row in self.offline[table].find(terms, top_k):
+                    hits.setdefault(row[index.key], row)
+        return list(hits.values())[:top_k]

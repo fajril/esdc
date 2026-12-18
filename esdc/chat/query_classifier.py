@@ -6,8 +6,10 @@ This reduces tool calls from 3-4 per query to 1-2 for most cases.
 
 from __future__ import annotations
 
+import contextlib
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import date
 from enum import Enum, auto
 
 
@@ -41,6 +43,51 @@ class RoutingDecision:
     skill_names: tuple[str, ...]
     required_knowledge: tuple[KnowledgeRequest, ...]
     visualization: bool = False
+
+
+NAVIGATION_TOOLS = (
+    "get_document_structure",
+    "search_within_document",
+    "read_document_section",
+    "read_document_pages",
+)
+
+
+@dataclass(frozen=True)
+class RoutePlan(RoutingDecision):
+    """The legacy allowed_tools are the initial bindings, in display order."""
+
+    tasks: tuple[tuple[str, str], ...] = ()
+    deferred_tools: tuple[str, ...] = ()
+    required_evidence: tuple[str, ...] = ()
+    selected_identity: str | None = None
+    as_of: str | None = None
+    report_year: int | None = None
+    doc_id: str | None = None
+    document_version: str | None = None
+    location: str | None = None
+    follow_up: bool = False
+    well_count: bool = False
+
+    @property
+    def initial_tools(self) -> tuple[str, ...]:
+        return self.allowed_tools
+
+    @property
+    def permitted_tools(self) -> tuple[str, ...]:
+        return self.initial_tools + self.deferred_tools
+
+    @property
+    def primary_goal(self) -> str:
+        return (
+            self.skill_names[0]
+            if self.skill_names
+            else self.classification.query_type.name
+        )
+
+    @property
+    def companion_tasks(self) -> tuple[str, ...]:
+        return self.skill_names[1:]
 
 
 @dataclass
@@ -606,7 +653,7 @@ def _ksmi_entity(query: str) -> str:
     return "izin berproduksi"
 
 
-def route_query(query: str, *, conversation_context: str = "") -> RoutingDecision:
+def _single_route(query: str, *, conversation_context: str = "") -> RoutingDecision:
     """Classify *query* and select the smallest required capability set.
 
     The current query is classified first. Prior conversation context is used
@@ -777,6 +824,200 @@ def route_query(query: str, *, conversation_context: str = "") -> RoutingDecisio
     )
 
 
+_DOC_FOLLOW_UP = re.compile(
+    r"\b(?:pengecualian|lampiran|pasal|halaman|exceptions?|annex|appendix|clause|page)(?:nya)?\b",
+    re.I,
+)
+_AS_OF = re.compile(
+    r"\b(?:as[_ ]of|per|berlaku(?: pada| sejak)?)\s*[:=]?\s*(\d{4}-\d\d-\d\d)\b", re.I
+)
+
+
+def route_query(
+    query: str, *, conversation_context: str = "", previous: RoutePlan | None = None
+) -> RoutingDecision:
+    """Compose explicit tasks. Prior reads supply references, never evidence."""
+    from esdc.chat.skills import discover_skills, skill_matches_query
+    from esdc.chat.tool_registry import display_tool_name
+    from esdc.configs import Config
+    from esdc.corpus.citations import mask_letter_numbers
+
+    if len(query) > 4096:
+        return _single_route(query)
+    options = Config.get_iris_config()
+    catalog = {s.name: s for s in discover_skills()}
+    strategic = skill_matches_query(catalog["strategic_analysis"], query)
+    if not options["composite_routing"]:
+        legacy = _single_route(query, conversation_context=conversation_context)
+        if (
+            strategic
+            and legacy.classification.query_type.name
+            in catalog["strategic_analysis"].query_types
+        ):
+            return replace(
+                legacy, skill_names=(*legacy.skill_names, "strategic_analysis")
+            )
+        return legacy
+
+    text = " ".join(query.lower().split())
+    if options["document_navigation"] and "/" in text:
+        text = mask_letter_numbers(text)
+    as_of = None
+    if match := _AS_OF.search(text):
+        with contextlib.suppress(ValueError):
+            as_of = date.fromisoformat(match[1]).isoformat()
+        text = _AS_OF.sub("", text)
+    # WAP followed by a year is a reporting filter, unless asking about policy.
+    wap_year = re.search(r"\bwap\s+(20\d\d)\b", text)
+    if not re.search(r"\b(?:aturan|syarat|batas|definisi|durasi|ksmi)\b", text):
+        text = re.sub(r"\bwap\s+(?=20\d\d\b)", "tahun ", text)
+    current = QueryClassifier().classify(text)
+    # A prior request can supply the subject for another search. Only an
+    # observed read can supply the ID and version for direct navigation.
+    doc_ref = bool(
+        (
+            (_DOC_FOLLOW_UP.search(text) and current.query_type == QueryType.AMBIGUOUS)
+            or re.search(r"\b(?:surat|dokumen) (?:itu|tadi|tersebut)\b", text)
+        )
+        and (
+            (
+                previous
+                and (previous.doc_id or "document_evidence" in previous.skill_names)
+            )
+            or (
+                not previous
+                and re.search(
+                    r"\b(?:surat|dokumen|documents?|letters?)\b",
+                    conversation_context[-2000:],
+                    re.I,
+                )
+            )
+        )
+    )
+    follow = doc_ref or _needs_conversation_context(text, current)
+    base = _single_route(
+        text, conversation_context="" if doc_ref else conversation_context
+    )
+    classification = base.classification
+    kind = classification.query_type
+    tasks = dict.fromkeys(base.skill_names, kind.name)
+    tools = list(base.allowed_tools)
+    history = bool(
+        re.search(r"\b(?:pod|proyek|project)\b", text)
+        and re.search(
+            r"\b(?:direvisi|revisi|revised|revisions?|riwayat|history|menggantikan|berlaku)\b",
+            query,
+            re.I,
+        )
+    )
+    document = (
+        doc_ref
+        or kind == QueryType.DOCUMENT
+        or bool(
+            re.search(
+                r"\b(?:surat|letters?|documents?|dokumen|notulen|berita acara)\b", text
+            )
+            and (
+                history
+                or not base.required_knowledge
+                or re.search(
+                    r"\b(?:baca|kutip|tunjukkan|cari|halaman|isi surat)\b", text
+                )
+            )
+        )
+    )
+    compare = bool(
+        (document or history)
+        and re.search(
+            r"\b(?:realisasi|actuals?|cadangan|reserves?|data proyek|project data|"
+            r"produksi|production)\b",
+            text,
+        )
+    )
+    if history or document or strategic:
+        if not base.required_knowledge:
+            tasks, tools = {}, []
+        if history or compare:
+            tasks["entity_history"] = "COMPLEX_FACTUAL"
+            tools.extend(["Entity Knowledge Explorer", "SQL Executor"])
+        if document:
+            tasks["document_evidence"] = "DOCUMENT"
+            tools.extend(catalog["document_evidence"].tools)
+        if compare or strategic:
+            tasks["resource_sql"] = "COMPLEX_FACTUAL"
+            tools.extend(["SQL Executor", "Schema Inspector"])
+        if strategic:
+            tasks["strategic_analysis"] = "COMPLEX_FACTUAL"
+            tools.append("strategic_analysis_data")
+        primary = QueryType[next(iter(tasks.values()))]
+        if primary != kind:
+            classification = replace(
+                classification,
+                query_type=primary,
+                suggested_table=None,
+                suggested_columns=[],
+                reason="Explicit task in current request",
+            )
+    if base.required_knowledge and re.search(
+        r"\b(?:remarks?|narasi proyek|isi groovy)\b", text
+    ):
+        tasks["project_narrative_analysis"] = "CONCEPTUAL"
+        tools.extend(catalog["project_narrative_analysis"].tools)
+
+    evidence = [item for name in tasks for item in catalog[name].required_evidence]
+    if history:
+        evidence.append("revision")
+        if document and compare and re.search(r"\b(?:halaman|pages?)\b", text):
+            evidence.append("revision_pages")
+    if compare and re.search(r"\b(?:realisasi|actuals?)\b", text):
+        evidence.append("actuals")
+    if document and re.search(
+        r"\b(?:(?:berapa(?: banyak)?|jumlah|hitung|how many|count|semua|all) "
+        r"(?:dokumen|surat|documents?|letters?)|dokumen (?:apa|mana) saja)\b",
+        text,
+    ):
+        evidence[evidence.index("document_read")] = "document_count"
+    if base.required_knowledge and "SQL Executor" in tools:
+        evidence.append("records")
+    deferred = (
+        []
+        if base.required_knowledge
+        else ["Entity Resolver", "Schema Inspector", "Table Lister"]
+    )
+    if "resource_sql" in tasks and not base.required_knowledge:
+        deferred.extend(
+            ["SQL Executor", "Entity Knowledge Explorer", "Semantic Search"]
+        )
+    doc_id = previous.doc_id if doc_ref and previous else None
+    if document and options["document_navigation"]:
+        (tools if doc_id else deferred).extend(map(display_tool_name, NAVIGATION_TOOLS))
+    entities = classification.detected_entities
+    year = wap_year[1] if wap_year else entities.get("report_year")
+    if wap_year:
+        classification = replace(
+            classification, detected_entities={**entities, "report_year": year}
+        )
+    prior = previous if follow else None
+    return RoutePlan(
+        classification,
+        tuple(dict.fromkeys(tools)),
+        tuple(tasks),
+        base.required_knowledge,
+        base.visualization,
+        tuple(tasks.items()),
+        tuple(n for n in deferred if n not in tools),
+        tuple(dict.fromkeys(evidence)),
+        selected_identity=prior.selected_identity if prior else None,
+        as_of=as_of or (prior.as_of if prior else None),
+        report_year=int(year) if year else (prior.report_year if prior else None),
+        doc_id=doc_id,
+        follow_up=follow,
+        well_count=bool(re.search(r"\b(?:sumur|wells?)\b", text)),
+        document_version=prior.document_version if prior and doc_id else None,
+        location=prior.location if prior and doc_id else None,
+    )
+
+
 def get_tools_for_classification(classification: QueryClassification) -> list[str]:
     """Return a static minimal route for legacy classification callers."""
     routes: dict[QueryType, list[str]] = {
@@ -881,20 +1122,16 @@ def format_classification_for_prompt(classification: QueryClassification) -> str
         lines.append(
             "- If auto-resolved entities above are sufficient → write SQL directly"
         )
-        lines.append("- If entities are unclear → call entity_resolver")
+        lines.append("- If entities are unclear use the bound identity lookup first")
 
     elif classification.query_type == QueryType.DOCUMENT:
         lines.append("**This is a document query (surat/MoM/berita acara).**")
-        lines.append(
-            "- For excerpts call document_search with query and filters."
-        )
+        lines.append("- For excerpts call document_search with query and filters.")
         lines.append("- DO NOT call entity_resolver — it cannot find documents")
         lines.append(
             "- Use document_reader(doc_id) for full text; page with offset=next_offset."
         )
-        lines.append(
-            "- If no results: tell the user no matching documents are ingested"
-        )
+        lines.append("- If no results: disclose the filters and lack of matches")
         lines.append(
             "- For 'berapa dokumen / dokumen apa saja / dokumen mana saja': "
             "call document_aggregator, NOT document_search (which returns "

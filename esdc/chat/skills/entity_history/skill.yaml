@@ -1,0 +1,11 @@
+name: entity_history
+version: 1
+role: primary
+description: Resolve registry identity and compare effective revisions.
+query_types: [COMPLEX_FACTUAL]
+required_evidence: [identity]
+tools: [Entity Knowledge Explorer]
+optional_tools: [execute_sql, entity_resolver]
+domain_dependencies: [pod_registry]
+token_budget: 512
+instructions: instructions.md

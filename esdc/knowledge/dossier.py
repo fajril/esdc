@@ -19,7 +19,11 @@ from typing import Any
 
 import duckdb
 
-from esdc.knowledge.freshness import compute_knowledge_basis, knowledge_freshness
+from esdc.knowledge.freshness import (
+    BasisGuard,
+    compute_knowledge_basis,
+    knowledge_freshness,
+)
 from esdc.knowledge.store import Claim, KnowledgeStore
 from esdc.llm_text import strip_thinking_tags
 from esdc.pod_registry.migrations import (
@@ -85,10 +89,6 @@ def gather_pod_context(
     doc_links = [e for e in edges if e.rel == "ABOUT_POD" and e.src_type == "document"]
     documents: list[dict[str, Any]] = []
     claims: list[Claim] = list(store.claims_for("pod", pod_id))
-    seen_claim_ids = {
-        (c.doc_id, c.claim_type, c.predicate, json.dumps(c.value, sort_keys=True))
-        for c in claims
-    }
     for link in sorted(doc_links, key=lambda e: e.src_id):
         row = sqlite_conn.execute(
             "SELECT doc_id, file_hash, doc_type, doc_date, subject, markdown "
@@ -110,14 +110,7 @@ def gather_pod_context(
             }
         )
         for c in store.claims_for_doc(row["doc_id"]):
-            key = (
-                c.doc_id,
-                c.claim_type,
-                c.predicate,
-                json.dumps(c.value, sort_keys=True),
-            )
-            if key not in seen_claim_ids:
-                seen_claim_ids.add(key)
+            if c not in claims and (c.subject_type != "pod" or c.subject_id == pod_id):
                 claims.append(c)
 
     project_ids = sorted({e.dst_id for e in edges if e.rel == "HAS_PROJECT"})
@@ -135,7 +128,7 @@ def gather_pod_context(
         resource = sqlite_conn.execute(
             "SELECT report_year, project_remarks FROM api_project_resources "
             "WHERE project_id = ? "
-            'ORDER BY CAST(report_year AS INTEGER) DESC, project_name, '
+            "ORDER BY CAST(report_year AS INTEGER) DESC, project_name, "
             '"project_remarks" LIMIT 1',
             (project_id,),
         ).fetchone()
@@ -257,6 +250,8 @@ def _build_dossier_prompt(context: dict[str, Any]) -> str:
             f"- [{c.doc_id}] {c.claim_type}.{c.predicate} = "
             f"{json.dumps(c.value, ensure_ascii=False)}"
             f"{f' (quote: {c.evidence})' if c.evidence else ''}"
+            f"{f' qualifiers: {c.qualifiers}' if c.qualifiers else ''}"
+            f"{f' locations: {c.locations}' if c.locations else ''}"
             for c in context["claims"]
         )
         or "(no extracted claims)"
@@ -355,6 +350,9 @@ def generate_pod_dossier(
     provider: str = "",
     model: str = "",
     force: bool = False,
+    *,
+    guard: BasisGuard | None = None,
+    run_basis: str | None = None,
 ) -> str:
     if not _is_current_pod_source(sqlite_conn):
         raise MigrationRefusedError(
@@ -365,7 +363,13 @@ def generate_pod_dossier(
         raise RuntimeError("dossier generation requires an idle SQLite connection")
     sqlite_conn.execute("BEGIN")
     try:
-        expected_basis = compute_knowledge_basis(sqlite_conn)
+        if guard and run_basis:
+            if not guard.matches(run_basis):
+                sqlite_conn.rollback()
+                return "stale"
+            expected_basis = run_basis
+        else:
+            expected_basis = compute_knowledge_basis(sqlite_conn)
         context = _ordered_dossier_context(
             gather_pod_context(pod_id, sqlite_conn, duck_conn, store)
         )
@@ -390,7 +394,11 @@ def generate_pod_dossier(
     text = strip_thinking_tags(llm_caller(_build_dossier_prompt(context))).strip()
     sqlite_conn.execute("BEGIN IMMEDIATE")
     try:
-        if compute_knowledge_basis(sqlite_conn) != expected_basis:
+        if (
+            not guard.matches(expected_basis)
+            if guard
+            else compute_knowledge_basis(sqlite_conn) != expected_basis
+        ):
             sqlite_conn.rollback()
             return "stale"
         current_context = _ordered_dossier_context(
@@ -484,7 +492,9 @@ def get_dossier(
                 entity_id,
                 sqlite_conn,
                 duck_conn,
-                KnowledgeStore(sqlite_conn),
+                # The whole read runs in the snapshot just verified above.
+                # Rehashing the full corpus per linked document adds no check.
+                KnowledgeStore(sqlite_conn, allow_stale=True),
             )
         )
         if pod_source_hash(context, load_guideline().content_hash) != row[4]:

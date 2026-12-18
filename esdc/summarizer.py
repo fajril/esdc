@@ -16,6 +16,8 @@ from typing import Any, Literal
 import duckdb
 from rich.progress import BarColumn, Progress, TextColumn, TimeElapsedColumn
 
+from esdc.chat.domain_knowledge.ksmi_rules import rule_context
+from esdc.chat.domain_knowledge.uncertainty import get_uncertainty_filter
 from esdc.chat.token_counter import (
     TokenCountSource,
     TokenUsage,
@@ -27,6 +29,7 @@ from esdc.console import console
 from esdc.db_security import _load_sql_script
 from esdc.dbmanager import _ensure_duckdb_database, get_duckdb_connection
 from esdc.llm_text import strip_thinking_tags
+from esdc.validate.rule_re5_helpers import ProjectLevel
 
 logger = logging.getLogger(__name__)
 
@@ -155,6 +158,13 @@ Konteks KSMI ringkas:
 - Kendala penting dapat berupa teknis, komersial, regulasi/legal, sosial-lingkungan,
   fasilitas, data, atau ketidakpastian subsurface.
 """.strip()
+
+
+def _rule_context() -> str:
+    if not Config.get_iris_config()["compiled_domain"]:
+        return ""
+    return rule_context()
+
 
 # The strategic summary command has a narrower output contract than the
 # interactive strategic-analysis skill. Keep this local to summary generation
@@ -1126,7 +1136,9 @@ def build_summary_prompt(
 
     if strategic_data:
         skill_instructions = _load_skill_instructions() or KSMI_PROMPT_CONTEXT
-        skill_instructions = f"{skill_instructions}\n\n{STRATEGIC_SUMMARY_CONTRACT}"
+        skill_instructions = (
+            f"{skill_instructions}\n{_rule_context()}\n\n{STRATEGIC_SUMMARY_CONTRACT}"
+        )
         prompt_data = _strategic_prompt_data(strategic_data)
         data_json = json.dumps(prompt_data, ensure_ascii=False, indent=2)
         return f"""
@@ -1227,6 +1239,7 @@ Tahun laporan: {year}
 Sumber utama: {source_level}
 
 {KSMI_PROMPT_CONTEXT}
+{_rule_context()}
 
 Tujuan:
 - Memberi manajemen gambaran jelas mengenai current situation, isu utama, kendala,
@@ -1374,18 +1387,20 @@ def _nkri_metrics(conn: duckdb.DuckDBPyConnection, year: int) -> dict[str, Any]:
 _DAYS = 365.0
 
 
-def _strategic_analysis_data(
+def strategic_analysis_data(
     conn: duckdb.DuckDBPyConnection,
     year: int,
     wk_name: str | None = None,
 ) -> dict[str, Any]:
     """Execute 4 strategic analysis queries, return pre-computed data.
 
-    When wk_name is provided, results are scoped to that working area.
+    Shared by chat and summary generation. When wk_name is provided,
+    both ranking and the contribution denominator are scoped to that WK.
     """
     wk_filter = "AND pr.wk_name = ?" if wk_name else ""
     wk_params: list[str] = [wk_name] if wk_name else []
     days = _DAYS
+    middle = get_uncertainty_filter("middle_value")
     analysis_year = year + 1
     outlook_year = year + 2
 
@@ -1421,10 +1436,10 @@ def _strategic_analysis_data(
             AND pt.year = ?
         WHERE pr.report_year = ?
           AND pr.onstream_year = ?
-          AND pr.uncert_level = '2. Middle Value'
+          AND pr.uncert_level = '{middle}'
           AND pt.tpf_oc > 0
           {wk_filter}
-        ORDER BY mbopd DESC
+        ORDER BY mbopd DESC, pr.wk_name, pr.project_name, pr.project_id
     """
     oil_data = _parse_analysis_query(
         conn,
@@ -1471,10 +1486,10 @@ def _strategic_analysis_data(
             AND pt.year = ?
         WHERE pr.report_year = ?
           AND pr.onstream_year = ?
-          AND pr.uncert_level = '2. Middle Value'
+          AND pr.uncert_level = '{middle}'
           AND pt.tpf_an > 0
           {wk_filter}
-        ORDER BY mmscfd DESC
+        ORDER BY mmscfd DESC, pr.wk_name, pr.project_name, pr.project_id
     """
     gas_data = _parse_analysis_query(
         conn,
@@ -1515,15 +1530,15 @@ def _strategic_analysis_data(
         FROM project_resources
         WHERE report_year = ?
           AND project_level IN (
-              'X0. Development Pending',
-              'E6. Further Development',
-              'X1. Discovery under Evaluation'
+              '{ProjectLevel.X0.value}',
+              '{ProjectLevel.E6.value}',
+              '{ProjectLevel.X1.value}'
           )
-          AND uncert_level = '2. Middle Value'
+          AND uncert_level = '{middle}'
           AND rec_mboe > 0
           AND onstream_year = ?
           {wk_filter.replace("pr.", "")}
-        ORDER BY rec_mboe DESC
+        ORDER BY rec_mboe DESC, wk_name, project_name, project_id
     """
     fd_data = _parse_analysis_query(
         conn, fd_sql, [year, analysis_year] + wk_params, fd_cols
@@ -1552,6 +1567,9 @@ def _strategic_analysis_data(
         exp_wk_filter = "AND wk_name = ?"
         exp_wk_params = [wk_name]
 
+    canonical_labels = ""
+    if Config.get_iris_config()["compiled_domain"]:
+        canonical_labels = f"'{ProjectLevel.X2.value}', '{ProjectLevel.X3.value}',"
     exp_sql = f"""
         SELECT
             report_year, wk_name, operator_name, field_name,
@@ -1567,15 +1585,17 @@ def _strategic_analysis_data(
         FROM project_resources
         WHERE report_year = ?
           AND project_level IN (
-              'X1. Discovery under Evaluation',
+              '{ProjectLevel.X1.value}',
+              {canonical_labels}
+              -- Historic spreadsheet labels
               'X2. Exploration Prospect',
               'X3. Exploration Lead'
           )
-          AND uncert_level = '2. Middle Value'
+          AND uncert_level = '{middle}'
           AND rec_mboe > 0
           AND onstream_year = ?
           {exp_wk_filter}
-        ORDER BY rec_mboe DESC
+        ORDER BY rec_mboe DESC, wk_name, project_name, project_id
     """
     exp_data = _parse_analysis_query(
         conn, exp_sql, [year, analysis_year] + exp_wk_params, exp_cols
@@ -1632,6 +1652,9 @@ def _strategic_analysis_data(
         "field_development": _resource_topic(fd_data, fd_outlook),
         "exploration_highlights": _resource_topic(exp_data, exp_outlook),
     }
+
+
+_strategic_analysis_data = strategic_analysis_data
 
 
 def _parse_analysis_query(
@@ -1887,8 +1910,11 @@ def _hash_source(
     source_items: list[dict[str, Any]] | dict[str, Any],
     metrics: dict[str, Any],
 ) -> str:
+    inputs: dict[str, Any] = {"source_items": source_items, "metrics": metrics}
+    if context := _rule_context():
+        inputs["rules"] = context
     payload = json.dumps(
-        {"source_items": source_items, "metrics": metrics},
+        inputs,
         ensure_ascii=False,
         sort_keys=True,
         default=str,

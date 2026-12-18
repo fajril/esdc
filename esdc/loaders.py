@@ -6,6 +6,7 @@ import contextlib
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -93,6 +94,7 @@ class ColumnSchema:
     aliases: tuple[str, ...] = field(default_factory=tuple)
     unit: str | None = None
     maps_to: tuple[str, ...] = field(default_factory=tuple)
+    empty_meaning: str | None = None
 
     @property
     def duckdb_type(self) -> str:
@@ -307,6 +309,10 @@ def load_schema_from_yaml(schema_path: Path | str) -> LoadSchema:
                 description=col_description,
                 aliases=tuple(alias.strip() for alias in raw_aliases if alias.strip()),
                 unit=unit or None,
+                empty_meaning=str(
+                    item.get("empty_meaning") or item.get("null_meaning") or ""
+                ).strip()
+                or None,
                 maps_to=tuple(
                     target.strip() for target in raw_maps_to if target.strip()
                 ),
@@ -350,6 +356,8 @@ def load_schema_from_yaml(schema_path: Path | str) -> LoadSchema:
             item["unit"] = column.unit
         if column.maps_to:
             item["maps_to"] = list(column.maps_to)
+        if column.empty_meaning:
+            item["empty_meaning"] = column.empty_meaning
         normalized_columns.append(item)
     normalized_raw: dict[str, Any] = {
         "table_name": table_name,
@@ -767,7 +775,7 @@ def lookup_loaded_schema(entity: str | None) -> str | None:
     except Exception:
         return None
 
-    needle = entity.casefold()
+    needle = entity.strip().casefold()
     try:
         exists = conn.execute(
             "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = ?",
@@ -777,68 +785,80 @@ def lookup_loaded_schema(entity: str | None) -> str | None:
             return None
         rows = conn.execute(
             "SELECT table_name, description, sheet_name, schema_yaml "
-            f"FROM {_METADATA_TABLE}"
+            f"FROM {_METADATA_TABLE} ORDER BY table_name"
         ).fetchall()
     finally:
         conn.close()
 
-    with contextlib.suppress(Exception):
-        build_loaded_schema_graph(rows)
+    exact, aliases = _loaded_schema_index(tuple(rows))
+    matches = exact.get(needle) or aliases.get(needle) or {}
+    if len(matches) > 1:
+        return "Ambiguous loaded schema: " + ", ".join(sorted(matches))
+    return next(iter(matches.values()), None)
 
+
+@lru_cache(maxsize=1)
+def _loaded_schema_index(
+    rows: tuple[tuple[str, str, str, str], ...],
+) -> tuple[dict[str, dict[str, str]], dict[str, dict[str, str]]]:
+    """The ordered metadata snapshot is the version, including alias-only edits."""
+    exact: dict[str, dict[str, str]] = {}
+    by_alias: dict[str, dict[str, str]] = {}
     for table_name, description, sheet_name, schema_yaml in rows:
-        data = yaml.safe_load(schema_yaml) or {}
-        if str(table_name).casefold() == needle:
-            columns = data.get("columns", [])
-            links = data.get("links", []) or []
-            lines = [
-                f"Loaded table: {table_name}",
-                f"Description: {description}",
-                f"Excel sheet: {sheet_name}",
-                "Columns:",
-            ]
-            for column in columns:
-                if isinstance(column, dict):
-                    unit = f" ({column['unit']})" if column.get("unit") else ""
-                    lines.append(
-                        f"- {column.get('name')}: {column.get('description')} "
-                        f"[{column.get('type')}{unit}]"
-                    )
-            if links:
-                lines.append("Entity links:")
-                for link in links:
-                    if isinstance(link, dict):
-                        lines.append(
-                            f"- {link.get('column')} links to "
-                            f"{link.get('entity_type')}.{link.get('target_key')}"
-                        )
-            return "\n".join(lines)
-
-        for column in data.get("columns", []):
-            if not isinstance(column, dict):
+        try:
+            data = yaml.safe_load(schema_yaml or "")
+        except yaml.YAMLError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        lines = [
+            f"Loaded table: {table_name}",
+            f"Description: {description}",
+            f"Excel sheet: {sheet_name}",
+            "Columns:",
+        ]
+        for column in data.get("columns") or []:
+            if not isinstance(column, dict) or not column.get("name"):
                 continue
+            name = column["name"]
+            full = f"{table_name}.{name}"
             aliases = column.get("aliases", []) or []
-            names = [column.get("name"), *aliases]
-            match = any(
-                isinstance(name, str) and name.casefold() == needle for name in names
+            unit = f" ({column['unit']})" if column.get("unit") else ""
+            empty = column.get("empty_meaning") or column.get("null_meaning")
+            lines.append(
+                f"- {name}: {column.get('description')} [{column.get('type')}{unit}]"
+                + (f" Empty: {empty}" if empty else "")
             )
-            if match:
-                unit = f"\nUnit: {column['unit']}" if column.get("unit") else ""
-                alias_text = f"\nAliases: {', '.join(aliases)}" if aliases else ""
-                maps_to = column.get("maps_to", []) or []
-                maps_to_text = (
-                    f"\nMaps to KSMI: {', '.join(maps_to)}" if maps_to else ""
-                )
-                return (
-                    f"Loaded column: {table_name}.{column.get('name')}\n"
-                    f"Description: {column.get('description')}\n"
-                    f"Type: {column.get('type')}"
-                    f"{unit}"
-                    f"{alias_text}\n"
-                    f"{maps_to_text}"
-                    "\n"
-                    "Source: loaded spreadsheet data dictionary."
-                )
-    return None
+            details = [
+                f"Loaded column: {full}",
+                f"Description: {column.get('description')}",
+                f"Type: {column.get('type')}",
+            ]
+            if unit:
+                details.append(f"Unit: {column['unit']}")
+            if aliases:
+                details.append(f"Aliases: {', '.join(aliases)}")
+            if column.get("maps_to"):
+                details.append(f"Maps to KSMI: {', '.join(column['maps_to'])}")
+            details.append(f"Empty: {empty or 'unspecified'}")
+            details.append("Source: loaded spreadsheet data dictionary.")
+            text = "\n".join(details)
+            for key in (full, name):
+                exact.setdefault(key.casefold(), {})[full] = text
+            for alias in aliases:
+                if alias.strip():
+                    for key in (alias, f"{table_name}.{alias}"):
+                        by_alias.setdefault(key.casefold(), {})[full] = text
+        if data.get("links"):
+            lines.append("Entity links:")
+            for link in data["links"]:
+                if isinstance(link, dict):
+                    lines.append(
+                        f"- {link.get('column')} links to "
+                        f"{link.get('entity_type')}.{link.get('target_key')}"
+                    )
+        exact.setdefault(table_name.casefold(), {})[table_name] = "\n".join(lines)
+    return exact, by_alias
 
 
 def print_load_result(result: LoadResult) -> None:

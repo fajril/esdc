@@ -6,6 +6,7 @@ docs/superpowers/specs/2026-07-25-dynamic-corpus-queries-design.md.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
 from collections.abc import Callable
@@ -20,6 +21,52 @@ from esdc.corpus.sampling import (
     sample_docs,
 )
 from esdc.llm_text import strip_thinking_tags
+
+
+def read_locked_cases(path: Path, sha256: str, *, split: str = "test") -> list[dict]:
+    """Load an independently pinned JSONL set; validate both partitions first.
+
+    Each case declares all document families it touches, including distractors.
+    Revisions share a family. Multi-document questions cannot bridge splits.
+    """
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError("case set digest mismatch")
+    owners: dict[tuple[str, str], str] = {}
+    ids = set()
+    rows = []
+    for line in data.decode().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        part = row["split"]
+        if part not in ("dev", "test") or not row["families"]:
+            raise ValueError("missing split or family")
+        if row["id"] in ids:
+            raise ValueError("duplicate case ID")
+        ids.add(row["id"])
+        for field in ("families", "expected"):
+            if not isinstance(row[field], list):
+                raise ValueError(field)
+            for key in row[field]:
+                if not key or owners.setdefault((field, key), part) != part:
+                    raise ValueError(f"{field} overlap between dev and test")
+        if part == split:
+            rows.append(row)
+    if not rows:
+        raise ValueError("empty case partition")
+    return rows
+
+
+def letter_index(bodies: list[tuple[str, str, str]]) -> dict[str, set[str]]:
+    """Keep collisions visible even when they include the citing document."""
+    from esdc.corpus.citations import normalize_letter_number
+
+    index: dict[str, set[str]] = {}
+    for doc_id, number, _ in bodies:
+        if key := normalize_letter_number(number):
+            index.setdefault(key, set()).add(doc_id)
+    return index
 
 
 @dataclass
@@ -172,20 +219,17 @@ def generate_cross_reference(
     store, call: Callable[[str], str], limit: int = 30, seed: int = 42
 ) -> list[dict]:
     """Query rows for document pairs linked by a letter-number citation."""
-    from esdc.corpus.citations import extract_letter_numbers, normalize_letter_number
+    from esdc.corpus.citations import extract_letter_numbers
 
-    bodies = store.document_bodies()
-    by_number: dict[str, str] = {}
-    for doc_id, doc_number, _md in bodies:
-        norm = normalize_letter_number(doc_number)
-        if norm:
-            by_number.setdefault(norm, doc_id)
+    bodies = list(store.document_bodies())
+    by_number = letter_index(bodies)
 
     pairs: list[tuple[str, str, str]] = []  # (citing, cited, excerpt)
     for doc_id, _num, markdown in bodies:
         for cited_num in extract_letter_numbers(markdown):
-            cited_id = by_number.get(cited_num)
-            if cited_id and cited_id != doc_id:
+            candidates = by_number.get(cited_num, set())
+            if len(candidates) == 1 and doc_id not in candidates:
+                (cited_id,) = candidates
                 pairs.append((doc_id, cited_id, markdown[:1500]))
                 break  # one query per citing document
 
@@ -267,6 +311,8 @@ def reconcile(
     progress_cb: Callable[[int, int], None] | None = None,
 ) -> tuple[list[dict], QueryMeta]:
     """Drop rows for vanished docs, regenerate changed docs, add new docs."""
+    if any("split" in row and "families" in row for row in existing_rows):
+        raise ValueError("cannot refresh locked evaluation cases")
     docs = store.list_documents()
     live_hash = dict(store.fingerprint_rows())
     by_type = _docs_by_type(docs)

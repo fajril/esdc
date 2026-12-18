@@ -1,9 +1,11 @@
 """LangGraph chat agent: graph state, model requests and tool dispatch."""
 
 import asyncio
+import hashlib
 import json
 import logging
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, cast
 
@@ -12,24 +14,32 @@ from langchain_core.messages import (
     AIMessage,
     AnyMessage,
     HumanMessage,
+    RemoveMessage,
     SystemMessage,
     ToolMessage,
 )
-from langchain_core.runnables import Runnable
+from langchain_core.runnables import Runnable, RunnableConfig
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.graph import END, START, StateGraph
 
 from esdc.chat.context_manager import (
+    IDENTITY_PROMPT,
     AgentState,
     ContextBudgetError,
     build_routing_context,
     fit_model_context,
     manage_context_node,
+    observe_evidence,
+    prior_document_read,
+    prior_identity_choice,
 )
+from esdc.chat.evidence import access_scope
 from esdc.chat.openterminal import get_openterminal_tools
 from esdc.chat.prompts import get_system_prompt
 from esdc.chat.query_classifier import (
+    NAVIGATION_TOOLS,
     QueryType,
+    RoutePlan,
     format_classification_for_prompt,
     route_query,
 )
@@ -37,8 +47,8 @@ from esdc.chat.skills import (
     discover_skills,
     inject_skills_into_prompt,
     select_skills_for_route,
-    skill_matches_query,
 )
+from esdc.chat.skills.strategic import strategic_analysis_data
 from esdc.chat.smart_query import simple_data_query
 from esdc.chat.tool_binding import ToolBindings, model_options, output_reserve
 from esdc.chat.tool_dispatch import (
@@ -51,12 +61,13 @@ from esdc.chat.tool_dispatch import (
 from esdc.chat.tool_dispatch import _tool_call_signature as _tool_call_signature
 from esdc.chat.tool_names import ToolNameMap
 from esdc.chat.tool_output import MAX_TOOL_RESULT_CHARS as MAX_TOOL_RESULT_CHARS
-from esdc.chat.tool_registry import INTERNAL_TOOL_NAMES
+from esdc.chat.tool_registry import INTERNAL_TOOL_NAMES, canonical_tool_name
 from esdc.chat.tools import (
     aggregate_documents,
     entity_resolver,
     execute_sql,
     explore_entity,
+    get_document_structure,
     get_recommended_table,
     get_resources_columns,
     get_schema,
@@ -64,16 +75,32 @@ from esdc.chat.tools import (
     knowledge_traversal,
     list_tables,
     read_document,
+    read_document_pages,
+    read_document_section,
     resolve_spatial,
     resolve_uncertainty_level,
     search_documents,
     search_problem_cluster,
+    search_within_document,
     semantic_search,
 )
 from esdc.llm_text import strip_thinking_tags
 from esdc.metrics import current_request, observe, resource_slot
 
 logger = logging.getLogger(__name__)
+
+_EVIDENCE_LABELS = {
+    "identity": "identitas POD/proyek",
+    "revision": "arah dan sumber revisi",
+    "revision_pages": "halaman surat yang terkait dengan masing-masing revisi",
+    "document_read": "isi surat atau dokumen pada revisi yang dimaksud",
+    "document_count": "jumlah dokumen unik",
+    "records": "data laporan untuk periode yang diminta",
+    "actuals": "realisasi proyek (target atau NULL tidak membuktikan realisasi)",
+    "rule": "aturan KSMI untuk kode yang diminta",
+    "narrative": "narasi proyek",
+    "geometry": "geometri lokasi",
+}
 
 
 class _GraphState(AgentState, total=False):
@@ -228,6 +255,14 @@ def _model_messages(
     )
     if strategy := state.get("strategy"):
         messages.append(SystemMessage(content=strategy))
+    if missing := state.get("missing_evidence"):
+        messages.append(
+            SystemMessage(
+                content="Still required: "
+                + ", ".join(missing)
+                + ". Retrieve missing evidence or explain the limitation."
+            )
+        )
     attempts = state.get("tool_call_count", 0)
     if attempts >= MAX_TOOL_CALLS:
         messages.append(SystemMessage(content=LIMIT_MESSAGE))
@@ -246,6 +281,7 @@ def _model_messages(
 def _default_tools() -> list[Any]:
     return [
         simple_data_query,
+        strategic_analysis_data,
         entity_resolver,
         knowledge_traversal,
         explore_entity,
@@ -253,6 +289,10 @@ def _default_tools() -> list[Any]:
         semantic_search,
         search_documents,
         read_document,
+        get_document_structure,
+        search_within_document,
+        read_document_section,
+        read_document_pages,
         aggregate_documents,
         execute_sql,
         get_schema,
@@ -361,14 +401,13 @@ def create_agent(
     terminal = get_openterminal_tools() or []
     # Direct library callers may not have gone through categorize_tools.
     # Reserve both Python and display names for the server's implementations.
-    client_tools = [
-        tool for tool in external_tools or () if tool.name not in INTERNAL_TOOL_NAMES
-    ]
-    external = set(external_tool_names or ()) - INTERNAL_TOOL_NAMES
+    reserved = INTERNAL_TOOL_NAMES
+    client_tools = [tool for tool in external_tools or () if tool.name not in reserved]
+    external = set(external_tool_names or ()) - reserved
     external.update(tool.name for tool in client_tools)
     renderers = {tool.name for tool in terminal}
     # Custom tools supplied explicitly by library callers have no classifier rule.
-    conditional = {tool.name for tool in selected} - {t.name for t in builtins}
+    conditional = {tool.name for tool in selected} - reserved
     all_tools = {tool.name: tool for tool in [*selected, *terminal, *client_tools]}
     parallel_reads = _parallel_reads(all_tools)
     # Providers such as OpenAI reject spaces in function names. Keep the
@@ -380,24 +419,61 @@ def create_agent(
     full_prompt = get_system_prompt()
     short_prompt = get_system_prompt(simple=True)
     all_names = sorted(all_tools)
+    registered = {canonical_tool_name(n): n for n in all_tools}
 
-    def init_node(state: _GraphState) -> dict[str, Any]:
+    def available(name: str) -> str:
+        return registered.get(canonical_tool_name(name), name)
+
+    def init_node(state: _GraphState, config: RunnableConfig) -> dict[str, Any]:
         messages = state["messages"]
+        scope = hashlib.sha256(
+            repr(
+                (
+                    access_scope.get(),
+                    config.get("configurable", {}).get("access_scope"),
+                    all_names,
+                )
+            ).encode()
+        ).hexdigest()
+        changed = state.get("access_scope", scope) != scope
+        previous = state.get("routing_decision")
+        removals = []
+        if changed:
+            last = next(
+                (
+                    i
+                    for i in reversed(range(len(messages)))
+                    if isinstance(messages[i], HumanMessage)
+                ),
+                len(messages),
+            )
+            removals = [RemoveMessage(id=m.id) for m in messages[:last] if m.id]
+            messages = messages[last:]
+            previous = None
+        elif previous is None:
+            previous = prior_document_read(messages)
         query = _latest_human_text(messages)
         decision = route_query(
-            query, conversation_context=build_routing_context(messages)
+            query,
+            conversation_context=build_routing_context(messages),
+            previous=previous if isinstance(previous, RoutePlan) else None,
         )
+        if (
+            isinstance(previous, RoutePlan)
+            and isinstance(decision, RoutePlan)
+            and state.get("ambiguous_identity")
+            and query.strip() in state.get("identity_choices", [])
+        ):
+            # A bare ID answers the previous clarification. Require a fresh
+            # lookup and all the supporting evidence for the original question.
+            decision = replace(
+                previous, selected_identity=query.strip(), follow_up=True
+            )
+        elif previous is None and not changed and isinstance(decision, RoutePlan):
+            decision = prior_identity_choice(messages, query.strip()) or decision
         classification = decision.classification
         query_type = classification.query_type.name
         selected_skills = select_skills_for_route(decision, skills)
-        for skill in skills:
-            if (
-                skill.name == "strategic_analysis"
-                and (query_type in skill.query_types or query_type == "AMBIGUOUS")
-                and set(skill.tools).issubset(decision.allowed_tools)
-                and skill_matches_query(skill, query[:4096])
-            ):
-                selected_skills.append(skill)
         compact = inject_skills_into_prompt(short_prompt, selected_skills)
         prompt = inject_skills_into_prompt(full_prompt, selected_skills)
         strategy = format_classification_for_prompt(classification)
@@ -412,22 +488,72 @@ def create_agent(
             strategy += (
                 f"\nMandatory first action: call Knowledge Traversal with {requests}."
             )
-        names = list(decision.allowed_tools)
+        if isinstance(decision, RoutePlan):
+            if "revision_pages" in decision.required_evidence:
+                strategy += (
+                    "\nUse REVISES and ABOUT_POD at depth 2 on the resolved ID. "
+                    "Read the supporting pages in both linked letters."
+                )
+            if "actuals" in decision.required_evidence:
+                strategy += (
+                    "\nSelect the raw measurement, resolved pod_id or project_id "
+                    "and reporting date. For wells use pod_monitoring.well_total_real "
+                    "and year(reported_date) AS report_year. Join pod_project via "
+                    "pod_id_seq. Filter the resolved ID and WAP by equality. Never "
+                    "coalesce missing values to targets or zero."
+                )
+            if decision.doc_id:
+                strategy += (
+                    f"\nRe-read doc_id={decision.doc_id}, "
+                    f"version={decision.document_version}, "
+                    f"last location={decision.location}; check exceptions and annexes."
+                )
+            if decision.selected_identity:
+                strategy += f"\nPreviously resolved ID: {decision.selected_identity}."
+            if decision.as_of:
+                strategy += f"\nEffective as_of={decision.as_of}."
+            if decision.report_year:
+                strategy += f"\nReporting filter: report_year={decision.report_year}."
+        names = [available(n) for n in decision.allowed_tools]
         # A custom graph may implement the simple lookup with SQL alone.
-        if query_type == "SIMPLE_FACTUAL" and "Simple Data Query" not in all_tools:
-            names.append("SQL Executor")
+        if query_type == "SIMPLE_FACTUAL" and "simple_data_query" not in registered:
+            names.append(available("SQL Executor"))
         extras = conditional.copy()
         if decision.visualization:
             extras.update(renderers)
         if classification.query_type == QueryType.AMBIGUOUS:
             extras.update(external)
         if tools is not None and not any(n in all_tools for n in names):
-            names = [tool.name for tool in selected]
+            # Preserve library discovery for custom graphs, without granting
+            # navigation or sandbox capabilities outside their route.
+            if query_type == "AMBIGUOUS":
+                names = [
+                    t.name
+                    for t in selected
+                    if canonical_tool_name(t.name)
+                    not in (
+                        *NAVIGATION_TOOLS,
+                        "esdc_shell_executor",
+                        "esdc_code_interpreter",
+                    )
+                ]
+            elif isinstance(decision, RoutePlan):
+                names = [
+                    available(n)
+                    for n in decision.deferred_tools
+                    if canonical_tool_name(n) not in NAVIGATION_TOOLS
+                ]
         allowed = [
             n
             for n in dict.fromkeys([*names, *sorted(extras)])
             if n in all_tools or n in external
         ]
+        logger.debug(
+            "route=%s skills=%s tools=%s",
+            query_type,
+            [(s.name, s.version) for s in selected_skills],
+            [canonical_tool_name(n) for n in allowed if n in reserved],
+        )
 
         updates: dict[str, Any] = {
             "system_prompt": prompt,
@@ -435,6 +561,16 @@ def create_agent(
             "strategy": strategy,
             "query_type": query_type,
             "routing_decision": decision,
+            "access_scope": scope,
+            "missing_evidence": list(decision.required_evidence)
+            if isinstance(decision, RoutePlan)
+            else [],
+            "candidate_ids": [],
+            "ambiguous_identity": False,
+            "identity_choices": [],
+            "document_links": [],
+            "revision_pairs": [],
+            "read_pages": [],
             "selected_skill_names": tuple(skill.name for skill in selected_skills),
             "can_expand_tools": not decision.required_knowledge,
             "initial_tools": allowed,
@@ -465,16 +601,23 @@ def create_agent(
         ):
             updates.update(
                 manage_context_node(
-                    {**state, "system_prompt": prompt},
+                    {**state, "messages": messages, "system_prompt": prompt},
                     context_length=window,
                     provider_type=provider_type,
                     model=model_name,
                     base_url=base_url,
                 )
             )
+        if removals:
+            updates["messages"] = [*removals, *updates.get("messages", [])]
         return updates
 
     async def agent_node(state: _GraphState) -> dict[str, Any]:
+        if state.get("ambiguous_identity"):
+            reason = IDENTITY_PROMPT
+            if choices := state.get("identity_choices"):
+                reason += " Pilihan ID: " + ", ".join(choices) + "."
+            return {"messages": [AIMessage(content=reason)]}
         synthesizing = state.get("tool_call_count", 0) >= MAX_TOOL_CALLS
         allowed = state.get("allowed_tools", all_names)
         names = tuple(name for name in allowed if name in all_tools)
@@ -509,6 +652,9 @@ def create_agent(
                     raise ContextBudgetError("Latest tool batch cannot fit")
                 break
             except ContextBudgetError:
+                logger.debug(
+                    "route=%s fallback=context_budget", state.get("query_type")
+                )
                 if prompt != compact:
                     prompt = compact
                     continue
@@ -533,8 +679,33 @@ def create_agent(
             "schema_tokens": schema_tokens,
             "output_reserve": reserve,
         }
+        missing = state.get("missing_evidence", [])
         try:
             reply = await _invoke(model, fitted)
+            if missing and reply.tool_calls:
+                # Providers can include an unverified answer alongside a call.
+                # Keep the call, including any provider-specific signatures.
+                extra = dict(reply.additional_kwargs)
+                extra.pop("reasoning_content", None)
+                reply = reply.model_copy(
+                    update={"content": "", "additional_kwargs": extra}
+                )
+            # A custom simple lookup can have a caller-defined result contract.
+            custom_lookup = (
+                state.get("query_type") == "SIMPLE_FACTUAL"
+                and "simple_data_query" not in registered
+            )
+            if missing and not reply.tool_calls and not custom_lookup:
+                logger.info(
+                    "route=%s fallback=missing_evidence kinds=%s",
+                    state.get("query_type"),
+                    missing,
+                )
+                reply = AIMessage(
+                    content="Belum dapat dipastikan. Bukti yang belum terverifikasi: "
+                    + ", ".join(_EVIDENCE_LABELS.get(k, k) for k in missing)
+                    + "."
+                )
         except asyncio.TimeoutError:
             # Let the HTTP adapter mark an interrupted answer incomplete.
             if current_request.get() is not None:
@@ -578,9 +749,57 @@ def create_agent(
         return "tools" if isinstance(reply, AIMessage) and reply.tool_calls else END
 
     async def tool_node(state: _GraphState) -> dict[str, Any]:
-        result = await dispatch(state, all_tools, external, parallel_reads)
+        start = time.perf_counter()
+        plan = state.get("routing_decision")
+        dispatch_state: AgentState = state
+        if isinstance(plan, RoutePlan):
+            known = set(state.get("candidate_ids", []))
+            if plan.doc_id:
+                known.add(plan.doc_id)
+            # Reject an entire navigation operation in a mixed batch if one
+            # call attempts to use a document outside this turn's candidates.
+            blocked = {
+                available(call["name"])
+                for call in cast(AIMessage, state["messages"][-1]).tool_calls
+                if canonical_tool_name(call["name"]) in NAVIGATION_TOOLS
+                and str(call["args"].get("doc_id", "")) not in known
+            }
+            if blocked:
+                dispatch_state = state.copy()
+                dispatch_state["allowed_tools"] = [
+                    n for n in state["allowed_tools"] if n not in blocked
+                ]
+        result = await dispatch(dispatch_state, all_tools, external, parallel_reads)
+        logger.debug(
+            "route=%s tools=%s latency_ms=%.1f",
+            state.get("query_type"),
+            [
+                canonical_tool_name(m.name)
+                for m in result["messages"]
+                if m.name in reserved
+            ],
+            (time.perf_counter() - start) * 1000,
+        )
         rounds = state.get("tool_rounds", 0) + 1
         result["tool_rounds"] = rounds
+        if isinstance(plan, RoutePlan):
+            if "actuals" in plan.required_evidence:
+                observed = await asyncio.to_thread(
+                    observe_evidence, state, plan, result["messages"]
+                )
+            else:
+                observed = observe_evidence(state, plan, result["messages"])
+            result.update(observed)
+            plan = result["routing_decision"]
+            navigation = {
+                available(n)
+                for n in plan.deferred_tools
+                if canonical_tool_name(n) in NAVIGATION_TOOLS
+            }
+            if navigation and (plan.doc_id or result["candidate_ids"]):
+                result["allowed_tools"] = sorted(
+                    set(state["allowed_tools"]) | (navigation & all_tools.keys())
+                )
         if state.get("can_expand_tools") and (
             rounds >= 2
             or any(
@@ -593,10 +812,18 @@ def create_agent(
                 verification.update(
                     {"SQL Executor", "Entity Knowledge Explorer", "Semantic Search"}
                 )
+            if isinstance(plan, RoutePlan):
+                verification = {
+                    available(n)
+                    for n in plan.deferred_tools
+                    if canonical_tool_name(n) not in NAVIGATION_TOOLS
+                }
+            logger.debug("route=%s fallback=verification", state.get("query_type"))
             result.update(
                 can_expand_tools=False,
                 allowed_tools=sorted(
                     set(state.get("initial_tools", state["allowed_tools"]))
+                    | set(result.get("allowed_tools", state["allowed_tools"]))
                     | (verification & all_tools.keys())
                 ),
                 strategy=state.get("strategy", "")

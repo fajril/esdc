@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from math import log
 from unittest.mock import Mock
 
-import ladybug as lb
 import pytest
 
 from esdc.chat.domain_knowledge.graph_search import GraphSearch, SearchIndex
@@ -13,6 +12,8 @@ from esdc.chat.domain_knowledge.ksmi_graph_manager import KSMIGraphManager
 from esdc.knowledge.freshness import compute_knowledge_basis, mark_knowledge_current
 from esdc.knowledge.linker import run_deterministic_linking
 from esdc.knowledge.store import KnowledgeStore
+
+lb = pytest.importorskip("ladybug")
 
 
 @pytest.fixture

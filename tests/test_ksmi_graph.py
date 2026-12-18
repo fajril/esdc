@@ -6,6 +6,9 @@ import pytest
 
 from esdc.chat.domain_knowledge.ksmi_graph_builder import KSMIGraphBuilder
 from esdc.chat.domain_knowledge.ksmi_graph_manager import KSMIGraphManager
+from esdc.chat.domain_knowledge.ksmi_loader import _load_schema
+
+pytest.importorskip("ladybug")
 
 
 @pytest.fixture(autouse=True)
@@ -34,6 +37,27 @@ class TestKSMIGraphBuilder:
 
     def test_build_from_yaml_succeeds(self, builder):
         assert builder.is_built
+
+    def test_graph_exact_matrix_and_nulls(self, manager):
+        matrix = _load_schema()["LevelTransitionRules"]["reachability_matrix"]
+        expected = {
+            (code, target)
+            for code, entry in matrix.items()
+            if code != "description"
+            for target in entry["reachable"]
+        }
+        actual = manager.get_transitions()
+        assert len(actual) == len(expected) == 81
+        assert {(r["from"], r["to"]) for r in actual} == expected
+        levels = manager.find_levels()
+        assert len(levels) == 18
+        assert {r["code"] for r in levels if r["is_pod_approved"] is None} == {
+            "E0",
+            "E4",
+            "E6",
+            "E7",
+            "E8",
+        }
 
     def test_idempotent_build(self, builder):
         builder.build_from_yaml()

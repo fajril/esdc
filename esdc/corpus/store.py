@@ -11,7 +11,8 @@ Read-path routing rule — split by purpose, not by read/write:
 
 * **Serving reads** (answering a user or agent: search, get_document,
   list_documents, find_doc_ids) run against DuckDB. They tolerate the
-  refresh window.
+  refresh window. Optional search locations are separately checked against
+  SQLite before being supplied as evidence.
 * **Deciding reads** (whose result determines a mutation: document_exists
   for ingest dedupe, fingerprint_rows, get_document_by_hash) run against
   SQLite. A stale answer here would re-ingest or double-delete.
@@ -52,6 +53,7 @@ import duckdb
 
 from esdc import data_cache, embedders
 from esdc.configs import Config
+from esdc.corpus import chunk_spans, citations, document_index
 from esdc.corpus.chunker import Chunk
 from esdc.dbmanager import get_duckdb_connection, load_duckdb_extension
 from esdc.embedders import MODEL_ID
@@ -376,6 +378,10 @@ class CorpusStore:
         self._embedder = embedder
         self._injected = embedder is not None
         self._resolved_signature: tuple | None = None
+
+    @staticmethod
+    def _navigation_enabled():
+        return Config.get_iris_config().get("document_navigation", True)
 
     @property
     def embedder(self) -> Any:
@@ -960,7 +966,9 @@ class CorpusStore:
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """
 
-    def insert_document(self, doc: dict[str, Any], chunks: list[Chunk]) -> None:
+    def insert_document(
+        self, doc: dict[str, Any], chunks: list[Chunk], *, replace_existing=False
+    ) -> None:
         """Insert a document (SQLite truth + DuckDB chunks).
 
         DuckDB holds derived data only: the chunks here, and the
@@ -971,6 +979,29 @@ class CorpusStore:
         self._require_writable()
         conn = self._get_connection()
         sconn = self._get_sqlite()
+        # Reject a truncated-hash collision before touching existing embeddings.
+        prior = sconn.execute(
+            "SELECT file_hash FROM documents WHERE doc_id=?", (doc["doc_id"],)
+        ).fetchone()
+        if prior:
+            if prior[0] != doc["file_hash"]:
+                raise ValueError("Document ID collision: file hashes differ")
+            if not replace_existing:
+                raise sqlite3.IntegrityError("Document already exists")
+        elif replace_existing:
+            raise ValueError("Document disappeared before replacement")
+        index = (
+            document_index.Document(
+                doc["doc_id"],
+                doc["file_hash"],
+                doc["markdown"],
+                doc["file_name"],
+                doc.get("page_count"),
+                doc["extraction_method"],
+            )
+            if self._navigation_enabled()
+            else None
+        )
         # The probe protects a vector write. With no chunks there is nothing to embed,
         # so the source row is written without a request.
         if chunks:
@@ -984,14 +1015,29 @@ class CorpusStore:
         )
         self._require_complete_batch(embed_texts, embeddings)
         values = self._doc_row_values(doc)
+        backup = {}
 
         # DuckDB holds derived data only: chunks here, the `documents`
         # mirror via refresh_mirror() at the end of the batch. The SQLite
         # row stays the commit marker, so it is written last.
         with self._write_transaction(conn):
+            if replace_existing:
+                # Keep the old source and all canonical links intact until the
+                # new index succeeds. Save only this document's derived rows.
+                for table in (self.CHUNK_TABLE, chunk_spans.ensure(conn)):
+                    backup[table] = conn.execute(
+                        f"SELECT * FROM {table} WHERE doc_id=?", [doc["doc_id"]]
+                    ).fetchall()
+                if not index:
+                    conn.execute(
+                        "DELETE FROM document_chunk_spans WHERE doc_id=?",
+                        [doc["doc_id"]],
+                    )
             conn.execute(
                 f"DELETE FROM {self.CHUNK_TABLE} WHERE doc_id = ?", [doc["doc_id"]]
             )
+            if index:
+                chunk_spans.replace(conn, index, chunks)
             if chunks:
                 conn.executemany(
                     f"""
@@ -1018,10 +1064,23 @@ class CorpusStore:
 
         try:
             with self._write_truth(sconn):
-                sconn.execute(
-                    self._DOC_INSERT_SQL_TEMPLATE.format(table=self.DOC_TABLE),
-                    values,
-                )
+                if replace_existing:
+                    assignments = ",".join(f"{k}=?" for k in _DOC_COLUMNS[1:-1])
+                    updated = sconn.execute(
+                        f"UPDATE documents SET {assignments},"
+                        "ingested_at=datetime('now') "
+                        "WHERE doc_id=? AND file_hash=?",
+                        (*values[1:], doc["doc_id"], doc["file_hash"]),
+                    )
+                    if updated.rowcount != 1:
+                        raise ValueError("Document changed during replacement")
+                else:
+                    sconn.execute(
+                        self._DOC_INSERT_SQL_TEMPLATE.format(table=self.DOC_TABLE),
+                        values,
+                    )
+                if index:
+                    document_index.publish(sconn, index)
                 from esdc.knowledge.freshness import (
                     invalidate_knowledge_after_dependency_change,
                 )
@@ -1033,12 +1092,22 @@ class CorpusStore:
             # Truth write failed: drop the chunks we just wrote so no
             # orphaned embeddings survive. (A later refresh would sweep
             # them anyway; this keeps the failure local.)
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception), self._write_transaction(conn):
                 conn.execute(
                     f"DELETE FROM {self.CHUNK_TABLE} WHERE doc_id = ?",
                     [doc["doc_id"]],
                 )
-                data_cache.bump_data_revision(self._db_path)
+                if index:
+                    conn.execute(
+                        "DELETE FROM document_chunk_spans WHERE doc_id=?",
+                        [doc["doc_id"]],
+                    )
+                for table, rows in backup.items():
+                    if rows:
+                        placeholders = ",".join("?" for _ in rows[0])
+                        conn.executemany(
+                            f"INSERT INTO {table} VALUES ({placeholders})", rows
+                        )
             raise
 
     def delete_document(self, doc_id: str) -> None:
@@ -1059,6 +1128,8 @@ class CorpusStore:
         conn = self._get_connection()
         with self._write_transaction(conn):
             conn.execute(f"DELETE FROM {self.CHUNK_TABLE} WHERE doc_id = ?", [doc_id])
+            chunk_spans.ensure(conn)
+            conn.execute("DELETE FROM document_chunk_spans WHERE doc_id=?", [doc_id])
             conn.execute(f"DELETE FROM {self.DOC_TABLE} WHERE doc_id = ?", [doc_id])
         sconn = self._get_sqlite()
         with self._write_truth(sconn):
@@ -1267,11 +1338,10 @@ class CorpusStore:
                 invalidate_knowledge_after_dependency_change,
             )
 
-            invalidate_knowledge_after_dependency_change(
-                sconn, actor="corpus:clear"
-            )
+            invalidate_knowledge_after_dependency_change(sconn, actor="corpus:clear")
         with self._write_transaction(conn):
             conn.execute(f"DELETE FROM {self.CHUNK_TABLE}")
+            conn.execute("DROP TABLE IF EXISTS document_chunk_spans")
             conn.execute(f"DELETE FROM {self.DOC_TABLE}")
 
         return counts
@@ -1310,6 +1380,16 @@ class CorpusStore:
 
         with self._write_transaction(conn):
             conn.execute(f"DELETE FROM {target} WHERE doc_id = ?", [doc_id])
+            staged = target == self.STAGING_TABLE
+            if self._navigation_enabled():
+                source = document_index.load(self._get_sqlite(), doc_id)
+                if source and source.markdown != doc["markdown"]:
+                    raise ValueError("Document changed during re-embed")
+                if source:
+                    chunk_spans.replace(conn, source, chunks, staged=staged)
+            else:
+                spans = chunk_spans.ensure(conn, staged=staged)
+                conn.execute(f"DELETE FROM {spans} WHERE doc_id=?", [doc_id])
             for chunk, embed_text, embedding in zip(
                 chunks, embed_texts, embeddings, strict=True
             ):
@@ -1398,12 +1478,14 @@ class CorpusStore:
         self._require_writable()
         conn = self._get_connection()
         conn.execute(f"DROP TABLE IF EXISTS {self.STAGING_TABLE}")
+        conn.execute("DROP TABLE IF EXISTS document_chunk_spans_reembed")
         conn.execute(self._chunks_table_sql(self.STAGING_TABLE, dim))
 
     def drop_staging_chunks(self) -> None:
         """Discard any staged re-embed; safe when nothing was staged."""
         conn = self._get_connection()
         conn.execute(f"DROP TABLE IF EXISTS {self.STAGING_TABLE}")
+        conn.execute("DROP TABLE IF EXISTS document_chunk_spans_reembed")
 
     def publish_staged_chunks(self, embedding_model: str, dim: int) -> None:
         """Publish a fully staged re-embed in one transaction.
@@ -1430,6 +1512,12 @@ class CorpusStore:
                 f"INSERT INTO {self.CHUNK_TABLE} SELECT * FROM {self.STAGING_TABLE}"
             )
             conn.execute(f"DROP TABLE IF EXISTS {self.STAGING_TABLE}")
+            conn.execute("DROP TABLE IF EXISTS document_chunk_spans")
+            chunk_spans.ensure(conn, staged=True)
+            conn.execute(
+                "ALTER TABLE document_chunk_spans_reembed "
+                "RENAME TO document_chunk_spans"
+            )
             conn.execute(
                 f"UPDATE {self.DOC_TABLE} SET embedding_model = ?",
                 [embedding_model],
@@ -1475,6 +1563,7 @@ class CorpusStore:
                     self.CHUNK_TABLE,
                 )
                 conn.execute(f"DROP TABLE IF EXISTS {self.CHUNK_TABLE}")
+                conn.execute("DROP TABLE IF EXISTS document_chunk_spans")
                 conn.execute(self._chunks_table_sql(self.CHUNK_TABLE, dim))
 
     def rebuild_indexes(self) -> None:
@@ -1508,6 +1597,21 @@ class CorpusStore:
             logger.error("[Corpus] FTS index failed | error=%s", e)
         finally:
             data_cache.bump_data_revision(self._db_path)
+
+    def backfill_chunk_spans(self, *, dry_run=True):
+        """Map pre-existing chunks without changing embedding text or vectors."""
+        cfg = Config.get_corpus_config()
+        if not dry_run:
+            self._require_writable()
+        conn = self._get_connection()
+        with contextlib.nullcontext() if dry_run else self._write_transaction(conn):
+            return chunk_spans.backfill_chunk_spans(
+                conn,
+                self._get_sqlite(),
+                chunk_size=cfg["chunk_size"],
+                overlap=cfg["chunk_overlap"],
+                dry_run=dry_run,
+            )
 
     def refresh_mirror(self) -> MirrorReport:
         """Rebuild the DuckDB derived tables from the SQLite truth.
@@ -1889,6 +1993,116 @@ class CorpusStore:
             query = f"Instruct: {_QUERY_INSTRUCT}\nQuery: {query}"
         return self.embedder.generate_embedding(query)
 
+    def _attach_sources(self, hits, cfg):
+        if self._read_only and not self._resolved_sqlite_path().is_file():
+            return  # A standalone legacy mirror can still return candidates.
+        chunk_spans.attach_sources(
+            self._get_connection(), self._get_sqlite(), hits, cfg
+        )
+
+    def _letter_search(self, query, filters, limit):
+        """Resolve explicit numbers before BM25 (which drops numeric tokens)."""
+        numbers = citations.extract_letter_numbers(query, query=True)
+        literal = citations.metadata_number(query)
+        if literal and literal not in numbers:
+            numbers.insert(0, literal)
+        else:
+            literal = ""
+        if not numbers:
+            return None
+        conn = self._get_connection()
+        clause, params = self._build_filter_clause(filters, "d")
+        rows = conn.execute(
+            "SELECT d.doc_id,d.doc_number FROM documents d "
+            f"WHERE d.doc_number IS NOT NULL{clause}",
+            params,
+        ).fetchall()
+        matches = citations.resolve_letter_numbers(numbers, rows)
+        if not self._read_only or self._resolved_sqlite_path().is_file():
+            # A metadata edit can change which letter is unique while leaving
+            # every embedding and Markdown byte unchanged.
+            clause, params = self._build_filter_clause(filters, "d", dialect="sqlite")
+            live = self._get_sqlite().execute(
+                "SELECT d.doc_id,d.doc_number FROM documents d "
+                f"WHERE d.doc_number IS NOT NULL{clause}",
+                params,
+            )
+            if citations.resolve_letter_numbers(numbers, live) != matches:
+                raise chunk_spans.StaleChunkError
+        if literal:
+            # Prefer the complete metadata spelling over a shorter substring.
+            # If it was prose, retain just the normal in-text references.
+            matches = matches[:1] if matches[0]["candidates"] else matches[1:]
+        if any(item["status"] == "ambiguous" for item in matches):
+            return {
+                "status": "ambiguous",
+                "results": [],
+                "count": 0,
+                "matches": matches,
+                "message": "Multiple letters share a number; narrow the filters.",
+            }
+        ids = [item["doc_id"] for item in matches if item["doc_id"]]
+        if not matches:
+            return None
+        docs = self._hydrate_docs(ids[:limit])
+        # A metadata-only sync can identify a letter before its first embedding.
+        has_chunks = conn.execute(
+            "SELECT 1 FROM information_schema.tables "
+            "WHERE table_catalog=current_database() AND table_schema=current_schema() "
+            "AND table_name='document_chunks'"
+        ).fetchone()
+        results = []
+        for doc_id in ids[:limit]:
+            doc = docs[doc_id]
+            row = None
+            if has_chunks:
+                row = conn.execute(
+                    "SELECT chunk_id,section,chunk_text FROM document_chunks "
+                    "WHERE doc_id=? ORDER BY chunk_index LIMIT 1",
+                    [doc_id],
+                ).fetchone()
+            hit = dict(
+                **doc,
+                score=1.0,
+                section=row[1] if row else None,
+                chunk_text=row[2] if row else "",
+            )
+            if row:
+                hit["chunk_id"] = row[0]
+            results.append(hit)
+        self._attach_sources(results, Config.get_corpus_config())
+        return {
+            "status": "success" if results else "no_results",
+            "count": len(results),
+            "results": results,
+            "matches": matches,
+            "truncated": len(ids) > limit,
+            "match": "letter_number",
+        }
+
+    def search_letter_number(
+        self, query: str, limit: int, filters: dict[str, Any] | None
+    ) -> dict[str, Any] | None:
+        """Resolve explicit references without requiring an embedding service."""
+        if not self._navigation_enabled():
+            return None
+        try:
+            return self._letter_search(query, filters, limit)
+        except chunk_spans.StaleChunkError:
+            return {
+                "status": "stale",
+                "results": [],
+                "count": 0,
+                "message": "Refresh document locations.",
+            }
+        except (duckdb.Error, sqlite3.Error):
+            return {
+                "status": "not_available",
+                "results": [],
+                "count": 0,
+                "message": "Letter index unavailable.",
+            }
+
     def search(
         self,
         query: str,
@@ -1901,6 +2115,9 @@ class CorpusStore:
         Never raises: missing tables/indexes are reported as
         status="not_available"; other failures as status="error".
         """
+        if result := self.search_letter_number(query, limit, filters):
+            return result
+        navigation = self._navigation_enabled()
         unavailable = self._corpus_unavailable()
         if unavailable is not None:
             return unavailable
@@ -1945,6 +2162,8 @@ class CorpusStore:
 
             doc_ids = list({r["doc_id"] for r in merged})
             docs_by_id = self._hydrate_docs(doc_ids)
+            if navigation:
+                self._attach_sources(merged, cfg)
 
             results = []
             for r in merged:
@@ -1971,9 +2190,18 @@ class CorpusStore:
                 # to decide whether a query found anything at all.
                 if "rerank_score" in r:
                     results[-1]["rerank_score"] = r["rerank_score"]
+                if "sources" in r:
+                    results[-1]["sources"] = r["sources"]
 
             return {"status": "success", "results": results, "count": len(results)}
 
+        except chunk_spans.StaleChunkError:
+            return {
+                "status": "stale",
+                "results": [],
+                "count": 0,
+                "message": "Refresh document locations.",
+            }
         except Exception as e:
             logger.error("[Corpus] search failed | error=%s", e)
             return {"status": "error", "message": str(e), "results": [], "count": 0}

@@ -1,5 +1,10 @@
 name: spatial_analysis
 version: 1
+role: primary
+required_evidence: [geometry, records]
+optional_tools: [esdc_code_interpreter]
+domain_dependencies: [spatial_layer_catalog]
+token_budget: 768
 description: "Spatial resolver and SQL workflow for geometry-aware questions."
 query_types:
   - SPATIAL

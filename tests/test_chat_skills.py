@@ -2,14 +2,65 @@
 
 from pathlib import Path
 
+import pytest
+
 from esdc.chat.query_classifier import route_query
 from esdc.chat.skills import (
     Skill,
+    _load_skills,
     discover_skills,
     select_skills,
     select_skills_for_route,
+    skill_catalog,
     skill_matches_query,
 )
+
+
+def test_catalog_from_manifests():
+    catalog = skill_catalog()
+    assert {row["name"] for row in catalog} == {s.name for s in discover_skills()}
+    assert all(
+        "instructions" not in row and row["required_evidence"] for row in catalog
+    )
+    assert (
+        next(row for row in catalog if row["name"] == "strategic_analysis")["role"]
+        == "companion"
+    )
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "version: 2",
+        "query_types: [FAKE]",
+        "tools: [fake]",
+        "optional_tools: [fake]",
+        "depends_on: [other]",
+        "instructions: ../secret.md",
+        "token_budget: 0",
+    ],
+)
+def test_reject_invalid_manifest(tmp_path, invalid):
+    (tmp_path / "secret.md").write_text("outside")
+    directory = tmp_path / "local"
+    directory.mkdir()
+    (directory / "skill.yaml").write_text(invalid)
+    with pytest.raises(ValueError):
+        _load_skills(tmp_path)
+
+
+def test_legacy_and_duplicate_or_cyclic_manifests(tmp_path):
+    for name in ("first", "second"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "skill.yaml").write_text("name: first")
+    with pytest.raises(ValueError, match="Duplicate"):
+        _load_skills(tmp_path)
+    (tmp_path / "second/skill.yaml").write_text("depends_on: [first]")
+    (tmp_path / "first/skill.yaml").write_text("depends_on: [second]")
+    with pytest.raises(ValueError, match="cyclic"):
+        _load_skills(tmp_path)
+    (tmp_path / "first/skill.yaml").write_text("description: legacy")
+    assert _load_skills(tmp_path)[0] == Skill(name="first", description="legacy")
 
 
 def _strategic_skill(triggers: list[str] | None = None) -> Skill:
@@ -92,8 +143,13 @@ def test_route_selection_rejects_unbound_tool_contract() -> None:
 
 def test_repository_playbooks_have_expected_route_contracts() -> None:
     by_name = {skill.name: skill for skill in discover_skills()}
-    assert {"ksmi_reasoning", "resource_sql", "project_narrative_analysis",
-            "spatial_analysis", "document_evidence"} <= set(by_name)
+    assert {
+        "ksmi_reasoning",
+        "resource_sql",
+        "project_narrative_analysis",
+        "spatial_analysis",
+        "document_evidence",
+    } <= set(by_name)
     assert by_name["ksmi_reasoning"].tools == ("Knowledge Traversal",)
     assert by_name["document_evidence"].query_types == ("DOCUMENT",)
 

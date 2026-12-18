@@ -206,6 +206,12 @@ class ResponseFunctionCallResult(BaseModel):
     status: Literal["completed", "failed"]
     call_id: str
     output: str | list[dict[str, Any]]
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    evidence_status: str | None = None
+    complete: bool | None = None
+    truncated: bool | None = None
+    warnings: list[str] = Field(default_factory=list)
+    cursor: str | None = None
     source: dict[str, Any] | None = Field(
         default=None,
         description=(

@@ -67,6 +67,8 @@ from pathlib import Path
 
 import duckdb
 
+from esdc.knowledge.publication import MIRRORED_TABLES, source_revision
+
 logger = logging.getLogger(__name__)
 
 DOC_TABLE = "documents"
@@ -218,6 +220,15 @@ def sweep_orphan_chunks(conn: duckdb.DuckDBPyConnection) -> int:
         ).fetchall()
     except duckdb.CatalogException:
         return 0  # chunks table not created yet (fresh install)
+    if conn.execute(
+        "SELECT 1 FROM duckdb_tables() WHERE database_name = current_database() "
+        "AND schema_name = 'main' AND table_name = 'document_chunk_spans'"
+    ).fetchone():
+        conn.execute(
+            "DELETE FROM document_chunk_spans s WHERE NOT EXISTS "
+            f"(SELECT 1 FROM {CHUNK_TABLE} c WHERE c.chunk_id = s.chunk_id "
+            "AND c.doc_id = s.doc_id)"
+        )
     if deleted:
         logger.info("[Mirror] orphan chunks removed | count=%d", len(deleted))
     return len(deleted)
@@ -227,10 +238,7 @@ def sweep_orphan_chunks(conn: duckdb.DuckDBPyConnection) -> int:
 # what lets execute_sql (which runs on DuckDB) reach the learned
 # knowledge graph. They are small — hundreds to low thousands of rows —
 # so a wholesale copy is cheaper than any sync.
-REGISTRY_TABLES = (
-    "kg_edge",
-    "kg_claim",
-)
+REGISTRY_TABLES = MIRRORED_TABLES
 
 # SQLite operational tables this module must never raw-mirror: the canonical
 # publisher owns their DuckDB shapes (see the module docstring), so a raw copy
@@ -279,6 +287,8 @@ def refresh_registry(
     losing its truth) is worth an info line.
     """
     copied: dict[str, int] = {}
+    # A standalone or interrupted copy cannot certify an earlier publication.
+    conn.execute("DROP TABLE IF EXISTS _knowledge_publication")
     with attached_truth(conn, sqlite_path) as truth:
         present = {
             r[0]
@@ -453,6 +463,7 @@ def refresh_all(conn: duckdb.DuckDBPyConnection, sqlite_path: Path) -> MirrorRep
     if preflight_error is not None:
         raise RuntimeError(preflight_error)
 
+    revision = source_revision(sqlite_path, verify_basis=False)
     report = MirrorReport()
     report.documents = refresh_documents(conn, sqlite_path)
     report.orphan_chunks = sweep_orphan_chunks(conn)
@@ -470,25 +481,19 @@ def refresh_all(conn: duckdb.DuckDBPyConnection, sqlite_path: Path) -> MirrorRep
         {result.table_name: result.row_count for result in publication.results}
     )
 
-    from esdc.knowledge.freshness import knowledge_freshness
-    from esdc.pod_registry.store import get_sqlite_readonly_connection
-
-    source = get_sqlite_readonly_connection(sqlite_path)
-    if source is not None:
-        try:
-            stale_knowledge = not knowledge_freshness(source).fresh
-        finally:
-            source.close()
-        if stale_knowledge:
-            mirrored = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT table_name FROM duckdb_tables() "
-                    "WHERE database_name = current_database()"
-                ).fetchall()
-            }
-            for table in ("kg_edge", "kg_claim"):
-                if table in mirrored:
-                    conn.execute(f'DELETE FROM "{table}"')
     report.views = create_views(conn)
+    current = source_revision(sqlite_path)
+    if current is None or current != revision:
+        for table in REGISTRY_TABLES:
+            if table in report.registry:
+                conn.execute(f'DELETE FROM "{table}"')
+                report.registry[table] = 0
+        if current is not None:
+            raise RuntimeError(
+                "Knowledge changed during publication; retry corpus sync"
+            )
+    else:
+        conn.execute(
+            "CREATE TABLE _knowledge_publication AS SELECT ? AS revision", [current]
+        )
     return report

@@ -17,6 +17,7 @@ from esdc.chat.agent import (
     generate_conversation_title,
 )
 from esdc.chat.event_streamer import astream_agent_events
+from esdc.chat.evidence import source_key, unique_sources
 from esdc.chat.smart_query import ENTITY_LEVEL_TABLE
 from esdc.chat.tool_registry import canonical_tool_name
 from esdc.configs import Config as Config  # Re-export for provider overrides.
@@ -87,7 +88,6 @@ _TOOL_SOURCE_MAP: dict[str, dict[str, str]] = {
         "resource_id": "project_resources",
     },
 }
-_SOURCES = {canonical_tool_name(k): v for k, v in _TOOL_SOURCE_MAP.items()}
 
 
 def _build_source_metadata(
@@ -95,18 +95,18 @@ def _build_source_metadata(
 ) -> dict[str, str] | None:
     """Recognize both Python aliases and the registered LangChain tool names."""
     name = canonical_tool_name(tool_name)
-    if name == "SQL Executor" and result:
+    if name == "execute_sql" and result:
         return {
             "resource_type": "sql_query",
             "resource_id": sql_table or "chat_database",
         }
-    if name == "Schema Inspector" and result:
+    if name == "get_schema" and result:
         match = re.match(r"Schema for '([a-zA-Z0-9_-]{1,128})':", result)
         return {
             "resource_type": "schema_lookup",
             "resource_id": match[1] if match else "information_schema.columns",
         }
-    if name in {"Simple Data Query", "Table Selector"} and result:
+    if name in {"simple_data_query", "get_recommended_table"} and result:
         # Cite the table actually queried, including when an earlier request
         # used the same tool for a different level of aggregation.
         try:
@@ -115,7 +115,7 @@ def _build_source_metadata(
             return None
         if not isinstance(data, dict):
             return None
-        if name == "Table Selector":
+        if name == "get_recommended_table":
             selected = data.get("table")
             if isinstance(selected, str) and re.fullmatch(r"[a-z_]{1,128}", selected):
                 return {"resource_type": "schema_lookup", "resource_id": selected}
@@ -124,7 +124,7 @@ def _build_source_metadata(
             if table and data.get("table") == table.value:
                 return {"resource_type": "sql_query", "resource_id": table.value}
         return None
-    source = _SOURCES.get(name)
+    source = _TOOL_SOURCE_MAP.get(name)
     return source.copy() if source else None
 
 
@@ -172,7 +172,8 @@ class _ResponseOutput:
         self.stream = stream
         self.seq = SequenceCounter()
         self.items: list[dict[str, Any]] = []
-        self.sources: list[dict[str, str]] = []
+        self.sources: list[dict[str, Any]] = []
+        self.source_keys: set[str] = set()
         self.call_ids: set[str] = set()
         self.sql_queries: dict[str, str] = {}
         self.result_ids: set[str] = set()
@@ -256,7 +257,7 @@ class _ResponseOutput:
         self.call_ids.add(call_id)
         item_id = generate_item_id("fc")
         args = call.get("args", {})
-        if canonical_tool_name(call.get("name", "")) == "SQL Executor" and isinstance(
+        if canonical_tool_name(call.get("name", "")) == "execute_sql" and isinstance(
             args, dict
         ):
             query = args.get("query")
@@ -301,15 +302,44 @@ class _ResponseOutput:
             call_id,
             event.get("result", ""),
         )
+        for key in ("evidence_status", "complete", "truncated", "warnings", "cursor"):
+            if key in event:
+                item[key] = event[key]
         if event.get("status") == "error":
             item["status"] = "failed"
-        elif source := _build_source_metadata(
-            event.get("tool_name", ""),
-            event.get("result", ""),
-            sql_table=event.get("sql_table"),
-        ):
-            item["source"] = source
-            self.sources.append({"type": "source_citation", **source})
+        elif event.get("status", "success") == "success" and event.get(
+            "evidence_status", "success"
+        ) in {"ok", "success", "partial"}:
+            refs = unique_sources(event.get("sources", [event.get("source")]))
+            if "sources" not in event and not refs:
+                source = _build_source_metadata(
+                    event.get("tool_name", ""),
+                    event.get("result", ""),
+                    sql_table=event.get("sql_table"),
+                )
+                if source:
+                    refs = [source]
+            # Existing simple lookup clients compare the two-field table
+            # citation by value. Keep its period, filters and revision in
+            # the full sources list alongside that legacy representation.
+            name = canonical_tool_name(event.get("tool_name", ""))
+
+            def citation(ref: dict[str, Any]) -> dict[str, Any]:
+                if (
+                    name == "simple_data_query"
+                    and ref.get("resource_type") == "sql_query"
+                ):
+                    keys = ("resource_type", "resource_id")
+                    return {k: ref[k] for k in keys if k in ref}
+                return ref
+
+            if refs:
+                item.update(source=citation(refs[0]), sources=refs)
+            for ref in unique_sources(event.get("model_sources", refs)):
+                key = source_key(ref)
+                if key not in self.source_keys:
+                    self.source_keys.add(key)
+                    self.sources.append({**citation(ref), "type": "source_citation"})
         if self.stream:
             yield create_output_item_added_event(
                 self.seq.next(),
@@ -383,7 +413,11 @@ async def _response_events(
                     limited = run.finish_reason == "length"
                 elif event["type"] == "tool_result":
                     query = output.sql_queries.pop(event.get("tool_call_id", ""), None)
-                    if query and event.get("status") != "error":
+                    if (
+                        query
+                        and not event.get("sources")
+                        and event.get("status") != "error"
+                    ):
                         # The SQL worker normally cached this parse. Keep a
                         # miss (e.g. disabled result cache) off the event loop.
                         info = await asyncio.to_thread(sql_metadata, query)

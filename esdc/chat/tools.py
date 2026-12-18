@@ -8,6 +8,7 @@ import logging
 import re
 import sqlite3
 import threading
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +27,13 @@ from esdc import embedders
 from esdc.chat.domain_knowledge.doc_schema import enum_values, render_tool_context
 from esdc.configs import Config
 from esdc.data_cache import bump_data_revision, data_revision, is_cacheable_sql
+from esdc.knowledge.publication import (
+    MIRRORED_TABLES,
+    require_current_projection,
+    verify_read_revision,
+)
 from esdc.metrics import current_request, observe
+from esdc.pod_registry.store import get_esdc_sqlite_path
 from esdc.query_results import (
     MAX_QUERY_ROWS,
     SQL_TIMEOUT,
@@ -44,6 +51,9 @@ _SearchLimit = Annotated[int, Field(ge=1, le=_MAX_SEARCH_RESULTS)]
 _sql_cache: diskcache.Cache | None = None
 _tool_cache: diskcache.Cache | None = None
 _cache_lock = threading.Lock()
+# Only remember query fingerprints whose bound dependencies were inspected
+# against this exact catalog revision. No SQL text or connection is retained.
+_ordinary_reads: OrderedDict[str, None] = OrderedDict()
 _MISSING = object()
 _FORMAT_VERSION = 4
 
@@ -71,8 +81,11 @@ def _get_cache() -> diskcache.Cache:
 
 def _get_cache_key(sql: str, db_path: str | Path | None = None) -> str:
     revision = data_revision(db_path or Config.get_chat_db_path())
+    source = data_revision(get_esdc_sqlite_path())
     scope = "server" if current_request.get() is not None else "local"
-    payload = f"sql:{_FORMAT_VERSION}:{scope}:{MAX_QUERY_ROWS}:{revision}:{sql}"
+    payload = (
+        f"sql:{_FORMAT_VERSION}:{scope}:{MAX_QUERY_ROWS}:{revision}:{source}:{sql}"
+    )
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
@@ -255,6 +268,12 @@ def _tool_cache_key(tool_name: str, **kwargs: Any) -> str:
     }
     if tool_name == "explore_entity":
         inputs["graph"] = _knowledge_revision()
+    if tool_name == "list_tables":
+        from esdc.knowledge.guideline import default_guideline_path
+
+        inputs["source"] = data_revision(get_esdc_sqlite_path())
+        inputs["guideline"] = data_revision(default_guideline_path())
+        inputs["section_learning"] = Config.get_iris_config()["section_learning"]
     vector_aggregate = (
         tool_name == "aggregate_documents"
         and kwargs.get("query") is not None
@@ -456,10 +475,14 @@ def _execute_sql_sync(
     try:
         request = _request or _prepare_sql(query, db_path)
         if request.key is not None:
-            cached = _lookup(_get_cache(), request.key, "sql")
-            if cached is not None:
-                return cached
-
+            with _cache_lock:
+                ordinary = request.key in _ordinary_reads
+            if ordinary:
+                cached = _lookup(_get_cache(), request.key, "sql")
+                if cached is not None:
+                    return cached
+        else:
+            ordinary = False
         conn = get_db_connection(
             request.path, isolated=current_request.get() is not None
         )
@@ -468,11 +491,23 @@ def _execute_sql_sync(
             if ";" in query and len(conn.extract_statements(query)) != 1:
                 return "Error: Only SELECT queries are allowed. Use a single statement."
             check_cancelled()
+            revision = require_current_projection(conn, query)
+            if request.key is not None and not ordinary:
+                cached = _lookup(_get_cache(), request.key, "sql")
+                if revision is None:
+                    with _cache_lock:
+                        _ordinary_reads[request.key] = None
+                        if len(_ordinary_reads) > 512:
+                            _ordinary_reads.popitem(last=False)
+                if cached is not None:
+                    verify_read_revision(revision)
+                    return cached
             result = conn.execute(query)
             if not result.description:
                 return "Query executed successfully. No results to display."
             header = " | ".join(col[0] for col in result.description)
             rows, total = fetch_preview(result, MAX_QUERY_ROWS)
+            verify_read_revision(revision)
         finally:
             conn.close()
             observe("sql_query_ms", (perf_counter() - start) * 1000)
@@ -595,11 +630,27 @@ def list_tables() -> str:
 
         output = "Available tables and views:\n\n"
 
-        tables = [item for item in items if item[1] == "BASE TABLE"]
+        hidden = {"knowledge_dossiers", "_knowledge_publication"}
+        tables = [
+            item
+            for item in items
+            if item[1] == "BASE TABLE" and item[0].casefold() not in hidden
+        ]
         views = [item for item in items if item[1] == "VIEW"]
 
+        graph = [t for t in tables if t[0].casefold() in MIRRORED_TABLES]
+        revision = None
         if tables:
             output += "Tables:\n"
+            if graph:
+                try:
+                    revision = require_current_projection(
+                        conn, f'SELECT * FROM "{graph[0][0]}"'
+                    )
+                except RuntimeError:
+                    tables = [t for t in tables if t not in graph]
+                    for name, _ in graph:
+                        output += f"  - {name} (stale; run esdc corpus sync)\n"
             # Catalog estimates can include deleted rows. Batch exact counts,
             # quoting catalog identifiers and keeping UNION depth bounded.
             for start in range(0, len(tables), 128):
@@ -625,7 +676,9 @@ def list_tables() -> str:
         if last_updated:
             output += f"\nData last updated: {last_updated}\n"
 
-        _save_tool_result(cache, cache_key, output)
+        verify_read_revision(revision)
+        if not graph or revision is not None:
+            _save_tool_result(cache, cache_key, output)
         return output
 
     except FileNotFoundError as e:
@@ -1521,7 +1574,12 @@ def _cached_search(key: str, search: Callable[[], dict[str, Any]]) -> dict[str, 
         if cached is not None:
             return json.loads(cached)
         result = search()
-        if result.get("status") in ("success", "no_results"):
+        if (
+            result.get("status") in ("success", "no_results")
+            and not result.get("truncated")
+            and result.get("complete", True)
+            and not result.get("warnings")
+        ):
             _save_tool_result(
                 cache, key, json.dumps(result, ensure_ascii=False, default=str)
             )
@@ -1548,6 +1606,21 @@ def _chat_corpus(*, embedder: Any = None):
     )
 
 
+def _document_cache_key(operation: str, **options: Any) -> str:
+    from esdc.chat.evidence import access_scope
+    from esdc.corpus.document_index import PARSER_VERSION
+    from esdc.pod_registry.store import get_esdc_sqlite_path
+
+    return _tool_cache_key(
+        operation,
+        corpus_revision=data_revision(get_esdc_sqlite_path()),
+        parser_version=PARSER_VERSION,
+        scope=access_scope.get(),
+        navigation=Config.get_iris_config()["document_navigation"],
+        **options,
+    )
+
+
 def _search_documents_result(
     query: str, limit: int, filters: dict[str, Any]
 ) -> dict[str, Any]:
@@ -1557,6 +1630,12 @@ def _search_documents_result(
         # A missing corpus must report not_available even without embeddings.
         readiness = _chat_corpus()
         try:
+            # Only letter identifiers containing a slash can bypass the
+            # normal readiness check on a metadata-only mirror.
+            if "/" in query:
+                exact = readiness.search_letter_number(query, limit, filters or None)
+                if exact is not None:
+                    return exact
             readiness.validate_readiness("search")
         finally:
             readiness.close()
@@ -1566,7 +1645,7 @@ def _search_documents_result(
         finally:
             store.close()
 
-    key = _tool_cache_key("search_documents", query=query, limit=limit, **filters)
+    key = _document_cache_key("search_documents", query=query, limit=limit, **filters)
     return _cached_search(key, search)
 
 
@@ -2094,7 +2173,7 @@ def aggregate_documents(
             "semantic_candidates": semantic_candidates,
             "limit": limit,
         }
-        cache_key = _tool_cache_key("aggregate_documents", **options, **filters)
+        cache_key = _document_cache_key("aggregate_documents", **options, **filters)
 
         # Operation-specific readiness: metadata-only and keyword-only queries
         # must not require the embedding column that semantic/hybrid consume.
@@ -2125,7 +2204,31 @@ def aggregate_documents(
                 else _CORPUS_INGEST_HINT
             )
 
-        return json.dumps(result, indent=2, ensure_ascii=False, default=str)
+        text = json.dumps(result, indent=2, ensure_ascii=False, default=str)
+        if result.get("status") == "success" and not result.get("approximate"):
+            from esdc.chat.evidence import EvidenceText
+
+            return EvidenceText(
+                text,
+                sources=[
+                    {
+                        "resource_type": "sql_query",
+                        "resource_id": "documents",
+                        "table": "documents",
+                        "aggregation": "count(distinct doc_id)",
+                        "filters": {
+                            **filters,
+                            "match": result.get("match"),
+                            "group_by": group_by,
+                        },
+                        "query_sha256": hashlib.sha256(
+                            (query or "").encode()
+                        ).hexdigest(),
+                        "unit": "documents",
+                    }
+                ],
+            )
+        return text
 
     except CorpusNotReadyError as e:
         logger.warning("[DocAggregate] corpus not ready | error=%s", e)
@@ -2269,6 +2372,86 @@ def read_document(
             store.close()
 
 
+@database_tool("Get Document Structure")
+def get_document_structure(
+    doc_id: str,
+    parent_id: str | None = None,
+    depth: Annotated[int, Field(ge=1, le=6)] = 1,
+    cursor: str | None = None,
+    max_chars: Annotated[int, Field(ge=1, le=40000)] = 8000,
+) -> str:
+    """List ordered sections under a document or parent. Read sections to quote."""
+    from esdc.chat.document_navigation import navigate
+
+    return navigate(
+        "get_document_structure",
+        doc_id,
+        cursor,
+        max_chars,
+        parent_id=parent_id,
+        depth=depth,
+    )
+
+
+@database_tool("Search Within Document")
+def search_within_document(
+    doc_id: str,
+    query: Annotated[str, Field(min_length=1, max_length=512)],
+    section_id: str | None = None,
+    limit: _SearchLimit = 10,
+    cursor: str | None = None,
+    max_chars: Annotated[int, Field(ge=1, le=40000)] = 8000,
+) -> str:
+    """Find passages in one document. Read the relevant section before quoting."""
+    from esdc.chat.document_navigation import navigate
+
+    return navigate(
+        "search_within_document",
+        doc_id,
+        cursor,
+        max_chars,
+        query=query,
+        section_id=section_id,
+        limit=limit,
+    )
+
+
+@database_tool("Read Document Section")
+def read_document_section(
+    doc_id: str,
+    section_id: str,
+    cursor: str | None = None,
+    max_chars: Annotated[int, Field(ge=1, le=40000)] = 8000,
+) -> str:
+    """Read by section ID. Cite only returned passages. Resume with cursor."""
+    from esdc.chat.document_navigation import navigate
+
+    return navigate(
+        "read_document_section", doc_id, cursor, max_chars, section_id=section_id
+    )
+
+
+@database_tool("Read Document Pages")
+def read_document_pages(
+    doc_id: str,
+    start_page: Annotated[int, Field(ge=1)],
+    end_page: Annotated[int | None, Field(ge=1)] = None,
+    cursor: str | None = None,
+    max_chars: Annotated[int, Field(ge=1, le=40000)] = 8000,
+) -> str:
+    """Read physical PDF pages (1-based, inclusive). For unpaged text use sections."""
+    from esdc.chat.document_navigation import navigate
+
+    return navigate(
+        "read_document_pages",
+        doc_id,
+        cursor,
+        max_chars,
+        start_page=start_page,
+        end_page=start_page if end_page is None else end_page,
+    )
+
+
 def _format_find_results(
     results: list[dict[str, Any]],
 ) -> str:
@@ -2356,7 +2539,7 @@ def knowledge_traversal(
     include_reachability: Annotated[
         bool,
         "If True and topic is 'transition' or 'level', auto-append the full "
-        "reachability matrix (Level → Allowed Targets) to the output. The "
+        "reachability matrix (Level → Candidate Targets) to the output. The "
         "queried entity, if any, is highlighted with a marker. Prevents "
         "common reasoning errors like claiming E3 can transition to E4 "
         "(only E0, E2, E5 are valid targets for E3). Default: True.",
@@ -2392,6 +2575,16 @@ def knowledge_traversal(
 
     Returns formatted text with definitions, key concepts, and rules.
     """
+    if Config.get_iris_config()["compiled_domain"]:
+        try:
+            compiled = _compiled_knowledge(
+                topic, entity, relationship, include_reachability
+            )
+            if compiled:
+                return compiled
+        except (ImportError, ValueError, OSError) as exc:
+            logger.warning("Domain catalog unavailable: %s", type(exc).__name__)
+
     if entity:
         try:
             from esdc.loaders import lookup_loaded_schema
@@ -2431,6 +2624,56 @@ def knowledge_traversal(
 _REACHABILITY_TOPICS = frozenset({"transition", "level"})
 
 
+def _compiled_knowledge(
+    topic: str, entity: str | None, relationship: str | None, include_matrix: bool
+) -> str:
+    from esdc.chat.domain_knowledge.catalog import lookup_domain, reachable_targets
+    from esdc.chat.domain_knowledge.ksmi_rules import rule_version, transitions
+    from esdc.chat.evidence import EvidenceText
+
+    if relationship and relationship.upper() != "CAN_TRANSITION_TO":
+        return ""  # Preserve typed relationship lookups in the graph adapter.
+    code = (entity or "").strip().upper().removeprefix("KSMI:")
+    levels = transitions().matrix
+    matrix = include_matrix and topic.lower() in _REACHABILITY_TOPICS
+    if code not in levels and entity:
+        if ":" not in entity and topic.lower() == "definition":
+            from esdc.loaders import lookup_loaded_schema
+
+            if loaded := lookup_loaded_schema(entity):
+                return loaded
+        return lookup_domain(entity)
+    if not entity and not matrix:
+        return ""
+    definition = lookup_domain(code) if code else ""
+    sources = definition.sources if isinstance(definition, EvidenceText) else None
+    lines = [definition] if code else []
+    if matrix:
+        lines.append(
+            f"Reachability Matrix ({rule_version()})\n"
+            "Explicit candidates only. Check direct prerequisites and RE5 separately."
+        )
+        for level in levels:
+            marker = ">>> " if code == level else ""
+            lines.append(f"{marker}{level} → {', '.join(reachable_targets(level))}")
+    elif relationship:
+        lines.append(f"{code} → {', '.join(reachable_targets(code))}")
+    return EvidenceText(
+        "\n".join(lines),
+        sources=sources
+        or [
+            {
+                "resource_type": "domain_lookup",
+                "resource_id": "ksmi_schema.yaml",
+                "version": rule_version(),
+                "rule_id": code or "LevelTransitionRules",
+                "yaml_path": "LevelTransitionRules.reachability_matrix"
+                + (f".{code}" if code else ""),
+            }
+        ],
+    )
+
+
 def _query_graph(
     entity: str | None,
     relationship: str | None,
@@ -2468,9 +2711,11 @@ def _query_graph(
 
 
 def _knowledge_revision() -> str:
+    from esdc.knowledge.publication import source_revision
     from esdc.pod_registry.store import get_esdc_sqlite_path
 
-    return data_revision(get_esdc_sqlite_path())
+    path = get_esdc_sqlite_path()
+    return f"{data_revision(path)}:{source_revision(path, verify_basis=False)}"
 
 
 def _get_instance_graph():
@@ -2497,6 +2742,7 @@ def _get_knowledge_context(
     if sconn is None:
         return None, []
     try:
+        sconn.execute("BEGIN")
         conn = None
         try:
             conn = get_db_connection()
@@ -2514,6 +2760,35 @@ def _get_knowledge_context(
             if not is_missing_table_error(exc):
                 raise
             claim_rows = []
+        from esdc.chat.evidence import access_scope
+        from esdc.corpus.document_index import current, digest, load
+
+        documents = {}
+
+        def verified_locations(claim: Any) -> list[dict[str, Any]]:
+            if not claim.locations:
+                return []
+            if claim.doc_id not in documents:
+                doc = load(sconn, claim.doc_id)
+                documents[claim.doc_id] = (
+                    doc if doc and current(sconn, doc) is not False else None
+                )
+            doc = documents[claim.doc_id]
+            if doc is None:
+                return []
+            refs = []
+            for _, start, end, quote in claim.locations:
+                if (
+                    0 <= start < end <= len(doc.markdown)
+                    and doc.markdown[start:end] == quote
+                    and quote == claim.evidence
+                ):
+                    refs.extend(doc.segments(start, end))
+            if scope := access_scope.get():
+                for ref in refs:
+                    ref["scope_sha256"] = digest(scope)
+            return refs
+
         claims = [
             {
                 "doc_id": c.doc_id,
@@ -2521,6 +2796,9 @@ def _get_knowledge_context(
                 "predicate": c.predicate,
                 "value": c.value,
                 "evidence": c.evidence,
+                "confidence": c.confidence,
+                "qualifiers": c.qualifiers,
+                "locations": verified_locations(c),
             }
             for c in claim_rows
         ]
@@ -2531,7 +2809,7 @@ def _get_knowledge_context(
 
 def _knowledge_is_current() -> bool:
     """Fail closed for stale v2 knowledge so cached graph output is hidden."""
-    from esdc.knowledge.freshness import knowledge_freshness
+    from esdc.knowledge.publication import current_revision
     from esdc.pod_registry.store import get_sqlite_readonly_connection
 
     sconn = get_sqlite_readonly_connection()
@@ -2545,7 +2823,7 @@ def _knowledge_is_current() -> bool:
             ).fetchone()
             is not None
         )
-        return not is_v2 or knowledge_freshness(sconn).fresh
+        return not is_v2 or current_revision() is not None
     except Exception as exc:  # noqa: BLE001 - a freshness read failure must hide stale KG
         logger.warning("[ExploreEntity] freshness check failed | %s", exc)
         return False
@@ -2553,7 +2831,9 @@ def _knowledge_is_current() -> bool:
         sconn.close()
 
 
-@database_tool("Entity Knowledge Explorer")
+# A cold lookup validates the whole corpus and builds the graph snapshot.
+# Use the same deadline as the other corpus searches, including queue time.
+@database_tool("Entity Knowledge Explorer", timeout=120)
 def explore_entity(
     entity: Annotated[
         str,
@@ -2566,6 +2846,15 @@ def explore_entity(
         "Optional filter: 'pod', 'project', 'field', 'working_area', "
         "'document'. Leave empty to search all types.",
     ] = None,
+    direction: Annotated[
+        str, "both, inbound or outbound; revisions point new to old."
+    ] = "both",
+    as_of: Annotated[
+        str | None, "Effective date YYYY-MM-DD, separate from report year."
+    ] = None,
+    relation_types: list[str] | None = None,
+    depth: Annotated[int, Field(ge=1, le=3)] = 1,
+    limit: _SearchLimit = 100,
 ) -> str:
     """Explore everything known about one entity via the knowledge graph.
 
@@ -2617,15 +2906,39 @@ def explore_entity(
             }
         )
 
-    cache = _get_tool_cache()
-    cache_key = _tool_cache_key(
-        "explore_entity", entity=entity, entity_type=entity_type
-    )
-    cached = _lookup(cache, cache_key)
-    if cached is not None:
-        return cached
+    from esdc.chat.evidence import access_scope, unique_sources
 
     try:
+        options = {
+            "direction": direction,
+            "as_of": as_of,
+            "relation_types": relation_types,
+            "depth": depth,
+            "limit": limit,
+        }
+        filtered = (
+            direction != "both"
+            or as_of is not None
+            or relation_types is not None
+            or depth != 1
+            or limit != 100
+        )
+        settings = Config.get_iris_config()
+        cache_args = dict(
+            entity=entity,
+            entity_type=entity_type,
+            **options,
+            backend=settings.get("graph_backend"),
+            scope=access_scope.get(),
+            contract=2,
+        )
+        cache = _get_tool_cache()
+        cache_key = _tool_cache_key("explore_entity", **cache_args)
+        cached = _lookup(cache, cache_key)
+        if cached is not None:
+            if cache_key != _tool_cache_key("explore_entity", **cache_args):
+                return json.dumps({"status": "stale", "message": "Knowledge changed."})
+            return cached
         graph = _get_instance_graph()
         if not graph.is_available():
             return json.dumps(
@@ -2648,20 +2961,77 @@ def explore_entity(
                     "message": f"No entity matching '{entity}'.",
                 }
             )
-        top = hits[0]
-        related = graph.neighbors(top["entity_type"], top["entity_id"])
-        dossier, claims = _get_knowledge_context(top["entity_type"], top["entity_id"])
+        query = entity.strip().casefold()
+        exact = [h for h in hits if str(h["entity_id"]).casefold() == query]
+        if not exact:
+            exact = [h for h in hits if str(h.get("name", "")).casefold() == query]
+        if len(exact or hits) > 1:
+            # Old untyped discovery callers consume the first candidate's
+            # type. Never attach that candidate's dossier or traverse it.
+            legacy = not filtered and entity_type is None
+            return json.dumps(
+                {
+                    "status": "success" if legacy else "ambiguous",
+                    "evidence_status": "ambiguous",
+                    "candidates": exact or hits,
+                    **(
+                        {"entity": hits[0], "other_matches": hits[1:]} if legacy else {}
+                    ),
+                    "message": "Choose one entity_id and entity_type before traversal.",
+                },
+                ensure_ascii=False,
+                default=str,
+            )
+        top = (exact or hits)[0]
+        identity = top["entity_type"], top["entity_id"]
+        traversal = graph.traverse(*identity, **options)
+        if not isinstance(traversal, dict):
+            if filtered:
+                return json.dumps({"status": "not_available"})
+            traversal = {}
+        status = traversal.get("status", "success")
+        if status == "unavailable":
+            status = "not_available"
+        # A resolved entity can have claims even when it has no neighbors.
+        if status == "no_results" and not filtered:
+            status = "success"
+        if status not in {"success", "ok"}:
+            return json.dumps(
+                {**traversal, "status": status, "entity": top}, default=str
+            )
+        related: dict[str, list[dict[str, Any]]] = {}
+        if filtered:
+            for path in traversal.get("paths", []):
+                if isinstance(path, dict) and path.get("edges"):
+                    edge = path["edges"][-1]
+                    related.setdefault(edge["rel"], []).append(edge)
+        else:
+            related = graph.neighbors(*identity)
+        dossier, claims = (
+            (None, []) if as_of is not None else _get_knowledge_context(*identity)
+        )
+        if cache_key != _tool_cache_key("explore_entity", **cache_args):
+            return json.dumps(
+                {"status": "stale", "message": "Knowledge changed. Retry."}
+            )
         result = json.dumps(
             {
+                **traversal,
+                "sources": unique_sources(
+                    [
+                        *traversal.get("sources", []),
+                        *(ref for c in claims for ref in c.get("locations", [])),
+                    ]
+                ),
                 "status": "success",
                 "entity": top,
-                "other_matches": hits[1:],
+                "other_matches": [],
                 "dossier": dossier["dossier_text"] if dossier else None,
                 "related": related,
                 "claims": claims,
                 "message": (
                     None
-                    if dossier
+                    if dossier or as_of is not None
                     else "No dossier for this entity yet (dossiers exist for "
                     "PODs after `esdc corpus learn`)."
                 ),
@@ -2670,7 +3040,8 @@ def explore_entity(
             ensure_ascii=False,
             default=str,
         )
-        _save_tool_result(cache, cache_key, result)
+        if not traversal.get("truncated") and not traversal.get("time_unknown"):
+            _save_tool_result(cache, cache_key, result)
         return result
     except Exception as e:
         logger.error("[ExploreEntity] failed | error=%s", type(e).__name__)

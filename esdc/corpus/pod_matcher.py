@@ -8,6 +8,7 @@ import sqlite3
 from collections import defaultdict
 from typing import Any
 
+from esdc.corpus.citations import normalize_letter_number
 from esdc.pod_registry.store import is_missing_table_error
 
 _MAX_SUGGESTIONS = 5
@@ -52,7 +53,7 @@ class PodMatcher:
             pod_id = str(record["pod_id"]).strip()
             if not pod_id:
                 continue
-            letter = _norm(record.get("pod_letter_num"))
+            letter = normalize_letter_number(record.get("pod_letter_num"))
             name = _norm(record.get("pod_name"))
             if letter and pod_id not in self._by_letter[letter]:
                 self._by_letter[letter].append(pod_id)
@@ -65,18 +66,20 @@ class PodMatcher:
         self, doc_number: Any = None, pod_names: list[str] | str | None = None
     ) -> tuple[str | None, str | None]:
         """Resolve only a unique exact letter or exact current POD name."""
-        letter = _norm(doc_number)
-        if letter:
-            matches = self._by_letter.get(letter, [])
-            if len(matches) == 1:
-                return matches[0], "letter_num_exact"
-            if matches:
-                return None, "letter_num_ambiguous"
+        matches = self._by_letter.get(normalize_letter_number(doc_number), [])
+        if len(matches) > 1:
+            return None, "letter_num_ambiguous"
 
         raw_names = pod_names if isinstance(pod_names, list) else [pod_names]
         exact_matches: set[str] = set()
         for raw in raw_names:
             exact_matches.update(self._by_name.get(_norm(raw), ()))
+        if matches:
+            if exact_matches and matches[0] not in exact_matches:
+                return None, "letter_name_conflict"
+            if len(exact_matches) > 1:
+                return None, "pod_name_ambiguous"
+            return matches[0], "letter_num_exact"
         if len(exact_matches) == 1:
             return next(iter(exact_matches)), "pod_name_exact_unique"
         if exact_matches:
@@ -95,7 +98,7 @@ class PodMatcher:
                 suggestions.append(pod_id)
                 reasons.append(reason)
 
-        letter = _norm(doc_number)
+        letter = normalize_letter_number(doc_number)
         letter_matches = self._by_letter.get(letter, []) if letter else []
         for pod_id in letter_matches[:_MAX_SUGGESTIONS]:
             reason = (
@@ -134,9 +137,7 @@ class PodMatcher:
             if len(suggestions) >= _MAX_SUGGESTIONS:
                 continue
             names = list(dict.fromkeys(name for name, _ in self._names))
-            close = difflib.get_close_matches(
-                norm, names, n=3, cutoff=_FUZZY_CUTOFF
-            )
+            close = difflib.get_close_matches(norm, names, n=3, cutoff=_FUZZY_CUTOFF)
             for candidate in close:
                 for _, pod_id in self._names:
                     if candidate == _ and len(suggestions) < _MAX_SUGGESTIONS:

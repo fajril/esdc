@@ -8,7 +8,7 @@ import sqlite3
 from dataclasses import dataclass
 from typing import Any
 
-from esdc.knowledge.guideline import load_guideline
+from esdc.knowledge.guideline import default_guideline_path, load_guideline
 
 _STATE_TABLE = "pod_knowledge_state"
 _DEPENDENCIES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -79,6 +79,50 @@ class KnowledgeFreshness:
     stored_basis_sha256: str | None
 
 
+class BasisGuard:
+    """Run-local optimization. A publication must still verify the full basis."""
+
+    def __init__(self, conn: sqlite3.Connection, guideline_hash: str, enabled: bool):
+        self.conn = conn
+        self.guideline_hash = guideline_hash
+        self.enabled = enabled
+        # Sample BEFORE opening the baseline read snapshot. A concurrent commit
+        # between the two reads may cause an extra hash, never a missed change.
+        self.version = self._version()
+        self.changes = conn.total_changes
+
+    def _version(self) -> tuple[int, int]:
+        return (
+            self.conn.execute("PRAGMA data_version").fetchone()[0],
+            self.conn.execute("PRAGMA schema_version").fetchone()[0],
+        )
+
+    def staged(self) -> None:
+        """Acknowledge only our own writes while still holding the writer lock."""
+        if not self.conn.in_transaction:
+            raise RuntimeError("staging requires an active transaction")
+        self.changes = self.conn.total_changes
+
+    def matches(self, basis: str) -> bool:
+        from esdc.configs import Config
+
+        version = self._version()
+        changes = self.conn.total_changes
+        guideline = hashlib.sha256(default_guideline_path().read_bytes()).hexdigest()
+        config_changed = (
+            guideline != self.guideline_hash
+            or Config.get_iris_config()["section_learning"] != self.enabled
+        )
+        if config_changed or version != self.version or changes != self.changes:
+            if compute_knowledge_basis(self.conn) != basis or config_changed:
+                return False
+            # Use the stamp preceding the successful check. Never pick up a
+            # writer that committed during or immediately after the full hash.
+            self.version = version
+            self.changes = changes
+        return True
+
+
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
     return (
         conn.execute(
@@ -90,8 +134,7 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
 
 def _available_columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {
-        str(row[1])
-        for row in conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+        str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")').fetchall()
     }
 
 
@@ -102,7 +145,16 @@ def compute_knowledge_basis(conn: sqlite3.Connection) -> str:
     and dossiers are deliberately excluded so numeric-only changes do not cause
     another LLM pass and generated output cannot invalidate its own basis.
     """
-    inputs: list[Any] = [["guideline", load_guideline().content_hash]]
+    from esdc.configs import Config
+
+    inputs: list[Any] = [
+        ["guideline", load_guideline().content_hash],
+        ["sections", Config.get_iris_config()["section_learning"], 1],
+        ["prompt", 2],
+        ["resolution", 2],
+        ["linker", 2],
+        ["dossier", 2],
+    ]
     for table, desired_columns in _DEPENDENCIES:
         if not _table_exists(conn, table):
             inputs.append([table, None])
@@ -135,8 +187,7 @@ def compute_knowledge_basis(conn: sqlite3.Connection) -> str:
         rows = [
             tuple(row)
             for row in conn.execute(
-                f'SELECT {distinct}{projection} FROM "{table}" '
-                f"ORDER BY {order_sql}"
+                f'SELECT {distinct}{projection} FROM "{table}" ORDER BY {order_sql}'
             ).fetchall()
         ]
         inputs.append([table, selected, rows])
@@ -179,9 +230,7 @@ def knowledge_freshness(conn: sqlite3.Connection) -> KnowledgeFreshness:
         f"SELECT basis_sha256 FROM {_STATE_TABLE} WHERE singleton_id=1"
     ).fetchone()
     stored_basis = None if stored is None else str(stored[0])
-    fresh = (
-        knowledge_generation == source_generation and stored_basis == current_basis
-    )
+    fresh = knowledge_generation == source_generation and stored_basis == current_basis
     return KnowledgeFreshness(
         fresh,
         source_generation,
@@ -257,6 +306,55 @@ def committed_marker_metadata(conn: sqlite3.Connection) -> tuple[Any, ...] | Non
     return marker + (str(knowledge[0]),)
 
 
+def archive_generation(conn: sqlite3.Connection) -> None:
+    """Retain the last complete snapshot across invalidation and interrupted runs."""
+    if (
+        not knowledge_freshness_markers(conn).fresh
+        and not conn.execute(
+            "SELECT 1 FROM learn_generation WHERE active IS NOT NULL"
+        ).fetchone()
+    ):
+        return
+    for table in (
+        "kg_edge",
+        "kg_edge_evidence",
+        "kg_claim",
+        "kg_claim_evidence",
+        "learn_state",
+        "kg_proposal",
+        "pod_knowledge_state",
+        "learn_generation",
+    ):
+        conn.execute(f"DROP TABLE IF EXISTS previous_{table}")
+        where = " WHERE retired_at IS NULL" if table == "kg_edge_evidence" else ""
+        conn.execute(f"CREATE TABLE previous_{table} AS SELECT * FROM {table}{where}")
+
+
+def _clear_derived(conn: sqlite3.Connection) -> None:
+    from esdc.knowledge.evidence import LINK_METHODS, reconcile
+    from esdc.knowledge.publication import advance_knowledge_revision
+    from esdc.knowledge.store import KnowledgeStore
+
+    advance_knowledge_revision(conn)
+    KnowledgeStore(conn).ensure_tables(commit=False)
+    archive_generation(conn)
+    reconcile(conn, [], methods=LINK_METHODS | {"llm_extracted"}, invalidate=True)
+    for table in (
+        "kg_claim_evidence",
+        "kg_claim",
+        "learn_state",
+        "learn_candidate_doc",
+    ):
+        conn.execute(f"DELETE FROM {table}")
+    conn.execute("DELETE FROM kg_proposal WHERE status='pending'")
+    conn.execute("UPDATE learn_generation SET active=NULL,candidate=NULL")
+    if _table_exists(conn, "documents"):
+        conn.execute(
+            "DELETE FROM learn_section_state "
+            "WHERE doc_id NOT IN (SELECT doc_id FROM documents)"
+        )
+
+
 def reconcile_knowledge_after_pod_change(
     conn: sqlite3.Connection,
     *,
@@ -282,16 +380,10 @@ def reconcile_knowledge_after_pod_change(
     previous_basis = None if row is None else str(row[0])
     changed = previous_basis != basis
     if changed:
-        from esdc.knowledge.store import KnowledgeStore
-
-        KnowledgeStore(conn).ensure_tables(commit=False)
-        for table in ("kg_edge", "kg_claim", "kg_proposal", "learn_state"):
-            if _table_exists(conn, table):
-                conn.execute(f'DELETE FROM "{table}"')
-        if (
-            _table_exists(conn, "documents")
-            and "suggested_pod_ids" in _available_columns(conn, "documents")
-        ):
+        _clear_derived(conn)
+        if _table_exists(
+            conn, "documents"
+        ) and "suggested_pod_ids" in _available_columns(conn, "documents"):
             conn.execute("UPDATE documents SET suggested_pod_ids=NULL")
         conn.execute(
             "UPDATE pod_registry_state SET knowledge_generation=NULL "
@@ -351,16 +443,10 @@ def invalidate_knowledge_after_dependency_change(
     changed = previous_basis != basis
 
     if changed or force:
-        from esdc.knowledge.store import KnowledgeStore
-
-        KnowledgeStore(conn, allow_stale=True).ensure_tables(commit=False)
-        for table in ("kg_edge", "kg_claim", "kg_proposal", "learn_state"):
-            if _table_exists(conn, table):
-                conn.execute(f'DELETE FROM "{table}"')
-        if (
-            _table_exists(conn, "documents")
-            and "suggested_pod_ids" in _available_columns(conn, "documents")
-        ):
+        _clear_derived(conn)
+        if _table_exists(
+            conn, "documents"
+        ) and "suggested_pod_ids" in _available_columns(conn, "documents"):
             conn.execute("UPDATE documents SET suggested_pod_ids=NULL")
         conn.execute(
             "UPDATE pod_registry_state SET knowledge_generation=NULL "
@@ -381,10 +467,30 @@ def invalidate_knowledge_after_dependency_change(
     return changed
 
 
-def mark_knowledge_current(conn: sqlite3.Connection, expected_basis: str) -> bool:
+def mark_knowledge_current(
+    conn: sqlite3.Connection, expected_basis: str, *, candidate: str | None = None
+) -> bool:
     """Mark knowledge fresh in the caller transaction if its inputs still match."""
     if not conn.in_transaction:
         raise RuntimeError("knowledge freshness update requires an active transaction")
+    pending = None
+    if _table_exists(conn, "learn_generation"):
+        row = conn.execute(
+            "SELECT candidate FROM learn_generation WHERE singleton_id=1"
+        ).fetchone()
+        pending = row[0] if row else None
+    if candidate != pending:
+        return False
+    if (
+        candidate is not None
+        and _table_exists(conn, "documents")
+        and conn.execute(
+            "SELECT doc_id FROM documents EXCEPT SELECT doc_id "
+            "FROM learn_candidate_doc WHERE generation=? LIMIT 1",
+            (candidate,),
+        ).fetchone()
+    ):
+        return False
     current_basis = compute_knowledge_basis(conn)
     if current_basis != expected_basis:
         return False
@@ -393,6 +499,15 @@ def mark_knowledge_current(conn: sqlite3.Connection, expected_basis: str) -> boo
     ).fetchone()
     if state is None:
         return False
+    from esdc.knowledge.publication import advance_knowledge_revision
+
+    advance_knowledge_revision(conn)
+    if candidate is not None:
+        conn.execute(
+            "UPDATE learn_generation SET active=candidate,candidate=NULL,"
+            "active_model=model_key WHERE candidate=?",
+            (candidate,),
+        )
     generation = int(state[0])
     ensure_knowledge_state_table(conn)
     conn.execute(

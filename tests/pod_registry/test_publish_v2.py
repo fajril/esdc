@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -12,7 +13,10 @@ import pytest
 
 from esdc.pod_registry.identity import ApprovalKey, issue_identity
 from esdc.pod_registry.migrations import initialize_registry_v2
-from esdc.pod_registry.publication import PodPublicationReport
+from esdc.pod_registry.publication import (
+    PodPublicationReport,
+    _create_table_from_sqlite,
+)
 from esdc.pod_registry.publish import publish_pod_registry
 
 # Minimal old-shaped fixture SQL: test material only. The store no longer carries
@@ -41,6 +45,26 @@ def _publish(source, target) -> PodPublicationReport:
     report = publish_pod_registry(source, target)
     assert isinstance(report, PodPublicationReport)
     return report
+
+
+def test_column_batches_keep_decimal_scale_large_integers_and_nulls():
+    amounts = [None, "12345678901234567890.12345678", "-0.00000001", "0.5", "0"]
+    rows = [(2**60 + i, amounts[i % len(amounts)]) for i in range(4097)]
+    with closing(sqlite3.connect(":memory:")) as source, duckdb.connect() as target:
+        source.execute("CREATE TABLE sample(i INTEGER PRIMARY KEY, amount TEXT)")
+        source.executemany("INSERT INTO sample VALUES (?, ?)", rows)
+        count = _create_table_from_sqlite(
+            target,
+            source,
+            "sample",
+            ("i", "amount"),
+            {"i": "integer", "amount": "decimal"},
+            {"i": "INTEGER", "amount": "DECIMAL(28,8)"},
+        )
+        assert count == len(rows)
+        assert target.execute("SELECT * FROM sample ORDER BY i").fetchall() == [
+            (i, Decimal(v) if v is not None else None) for i, v in rows
+        ]
 
 
 def _source(path):

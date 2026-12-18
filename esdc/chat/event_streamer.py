@@ -3,7 +3,8 @@
 Token streams use astream_events(version="v2"). Non-streaming API calls can
 read completed node updates without enabling provider token callbacks.
 
-Model-agnostic: does not filter or transform content. Thinking tags
+While evidence is pending, publish only the node's checked update.
+For ordinary token streams, thinking tags
 pass through as-is in content tokens — the consuming frontend
 (e.g. OpenWebUI) handles detection and rendering.
 If a model emits a `reasoning_content` field on AIMessageChunk,
@@ -25,6 +26,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 
 from esdc.chat.tool_names import ToolNameMap
+from esdc.chat.tool_output import tool_result
 from esdc.chat.tool_registry import canonical_tool_name
 
 logger = logging.getLogger("esdc.chat.event_streamer")
@@ -125,7 +127,7 @@ class _StreamState:
     def tool_result(
         self, call_id: str, name: str, result: str, status: str
     ) -> dict[str, Any]:
-        if canonical_tool_name(name) == "Code Interpreter" and status == "success":
+        if canonical_tool_name(name) == "esdc_code_interpreter" and status == "success":
             for image in re.findall(r"!\[Generated Plot\]\(https?://[^)]+\)", result):
                 if image not in self.images:
                     self.images.append(image)
@@ -136,6 +138,27 @@ class _StreamState:
             "result": result,
             "status": status,
         }
+
+    def message_result(self, name: str, message: ToolMessage) -> dict[str, Any]:
+        event = self.tool_result(
+            message.tool_call_id, name, _client_result(message), message.status
+        )
+        model = message.response_metadata
+        client = message.artifact if isinstance(message.artifact, dict) else {}
+        if "client_result" in client and ("sources" in client or "sources" in model):
+            event["model_result"] = _coerce_content_to_str(message.content)
+        for key in ("evidence_status", "truncated", "complete", "cursor", "warnings"):
+            if key in client or key in model:
+                event[key] = client.get(key, model.get(key))
+        if message.status == "success" and not model.get("inconclusive"):
+            sources = model.get("sources", [])
+            if "sources" in client or sources:
+                event["sources"] = client.get("sources", sources)
+                if event["sources"]:
+                    event["source"] = event["sources"][0]
+                if sources != event["sources"]:
+                    event["model_sources"] = sources
+        return event
 
     def tool_events(self, output: dict[str, Any]) -> Iterator[dict[str, Any]]:
         """Each node result, including a rejection, consumes exactly its own ID."""
@@ -149,9 +172,7 @@ class _StreamState:
                     "[STREAM] Unmatched or duplicate tool result: %s", call_id
                 )
                 continue
-            yield self.tool_result(
-                call_id, name, _client_result(message), message.status
-            )
+            yield self.message_result(name, message)
 
         # Accepted external calls are the only calls the node leaves unanswered.
         # A rejected external call already has an error ToolMessage above.
@@ -187,9 +208,7 @@ class _StreamState:
         if isinstance(output, ToolMessage):
             call_id = output.tool_call_id
             name = self.pending.pop(call_id, output.name or name)
-            return self.tool_result(
-                call_id, name, _client_result(output), output.status
-            )
+            return self.message_result(name, output)
         matches = [
             call_id
             for call_id, tool_name in self.pending.items()
@@ -201,8 +220,8 @@ class _StreamState:
         else:
             logger.warning("[STREAM] No unique tool_call_id for callback: %s", name)
             call_id = ""
-        content = "" if output is None else str(output)
-        return self.tool_result(call_id, name, content, "success")
+        message = tool_result(name, call_id, "" if output is None else output)
+        return self.message_result(name, message)
 
 
 async def astream_agent_events(
@@ -217,7 +236,7 @@ async def astream_agent_events(
     Yields normalized event dicts:
       {"type": "token", "content": "..."}
           Individual LLM token from on_chat_model_stream.
-          Content is passthrough — no filtering applied.
+          Guarded calls emit text only after the node checks the response.
 
       {"type": "reasoning_token", "content": "..."}
           Token from AIMessageChunk.reasoning_content, if present.
@@ -257,6 +276,7 @@ async def astream_agent_events(
     wire = getattr(agent, "_esdc_tool_name_map", None)
     model_output: AIMessage | None = None
     graph_mode = updates_only
+    awaiting_evidence = False
     source = None
 
     try:
@@ -281,6 +301,10 @@ async def astream_agent_events(
             name = event.get("name", "")
 
             if event_type in ("on_chat_model_stream", "on_llm_stream"):
+                # LangGraph propagates callbacks even with callbacks=[] on the
+                # model. Never send provisional text or reasoning to a client.
+                if awaiting_evidence:
+                    continue
                 chunk = data.get("chunk")
                 if not chunk:
                     continue
@@ -304,6 +328,9 @@ async def astream_agent_events(
             elif event_type == "on_chain_start" and name == "agent":
                 graph_mode = True
                 model_output = None
+                inputs = data.get("input")
+                if isinstance(inputs, dict) and "missing_evidence" in inputs:
+                    awaiting_evidence = bool(inputs["missing_evidence"])
 
             elif event_type == "on_chat_model_end":
                 # Provider callbacks precede the node's ID normalization.
@@ -332,6 +359,8 @@ async def astream_agent_events(
                 output = data.get("output")
                 if not isinstance(output, dict):
                     continue
+                if name in ("init", "tools") and "missing_evidence" in output:
+                    awaiting_evidence = bool(output["missing_evidence"])
                 for item in state.node_events(name, output, model_output):
                     yield item
                 if name in ("agent", "tools"):

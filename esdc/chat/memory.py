@@ -2,9 +2,19 @@
 
 # Standard library
 import uuid
+from inspect import signature
 
 # Third-party
 from langgraph.checkpoint.memory import MemorySaver
+from langgraph.checkpoint.serde.jsonplus import JsonPlusSerializer
+
+from esdc.chat.query_classifier import (
+    KnowledgeRequest,
+    QueryClassification,
+    QueryType,
+    RoutePlan,
+    RoutingDecision,
+)
 
 
 def create_checkpointer() -> MemorySaver:
@@ -14,7 +24,20 @@ def create_checkpointer() -> MemorySaver:
     across sessions, you'd want to use a persistent checkpointer like
     SQLiteSaver or PostgreSQLSaver.
     """
-    return MemorySaver()
+    # Older checkpoint releases predate strict MessagePack deserialization.
+    if "allowed_msgpack_modules" not in signature(JsonPlusSerializer).parameters:
+        return MemorySaver()
+    return MemorySaver(
+        serde=JsonPlusSerializer(
+            allowed_msgpack_modules=(
+                QueryType,
+                QueryClassification,
+                KnowledgeRequest,
+                RoutingDecision,
+                RoutePlan,
+            )
+        )
+    )
 
 
 def create_thread_id() -> str:
