@@ -1036,8 +1036,9 @@ def run_commit(
 
                     p.status("embed + insert")
                     if exists and force:
-                        store.delete_document(doc["doc_id"])
-                    store.insert_document(doc, chunks)
+                        store.insert_document(doc, chunks, replace_existing=True)
+                    else:
+                        store.insert_document(doc, chunks)
                     if pending:
                         raw_meta["reviewed"] = True
                         write_sidecar_file(sc, raw_meta, body)
