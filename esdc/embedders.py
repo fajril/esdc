@@ -24,6 +24,7 @@ import logging
 import math
 import threading
 import time
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -754,8 +755,9 @@ def probe_memo_key(
 # request per (effective config, DB state), not one per operation; a chat turn
 # builds a fresh CorpusStore per tool call, so the memo cannot live only on the
 # store. The client identity is part of the key: HTTP clients expose a stable
-# `cache_key`, while an injected test client falls back to its object id.
-_PROBE_MEMO: dict[tuple[Any, ...], None] = {}
+# `cache_key`. For other clients an object ID is only a lookup hint: Python
+# may recycle it as soon as the previous client is released.
+_PROBE_MEMO: dict[tuple[Any, ...], weakref.ReferenceType[Any] | None] = {}
 _PROBE_MEMO_LOCK = threading.Lock()
 _PROBE_MEMO_MAX = 2048
 
@@ -769,7 +771,7 @@ def client_identity(embedder: Any) -> tuple[Any, ...]:
         except TypeError:
             pass
         else:
-            return key
+            return ("connection", key)
     return ("instance", id(embedder))
 
 
@@ -777,16 +779,27 @@ def probe_is_verified(key: tuple[Any, ...], embedder: Any) -> bool:
     """True when this exact config/DB/client state already passed the probe."""
     full = key + (client_identity(embedder),)
     with _PROBE_MEMO_LOCK:
-        return full in _PROBE_MEMO
+        if full not in _PROBE_MEMO:
+            return False
+        owner = _PROBE_MEMO[full]
+        return owner is None or owner() is embedder
 
 
 def remember_probe_verified(key: tuple[Any, ...], embedder: Any) -> None:
     """Record a successful probe check for this exact state."""
-    full = key + (client_identity(embedder),)
+    identity = client_identity(embedder)
+    owner = None
+    if identity[0] == "instance":
+        try:
+            owner = weakref.ref(embedder)
+        except TypeError:
+            # Without a stable key or weak reference, revalidate on each use.
+            return
+    full = key + (identity,)
     with _PROBE_MEMO_LOCK:
         if len(_PROBE_MEMO) >= _PROBE_MEMO_MAX:
             _PROBE_MEMO.clear()
-        _PROBE_MEMO[full] = None
+        _PROBE_MEMO[full] = owner
 
 
 def clear_probe_memo() -> None:

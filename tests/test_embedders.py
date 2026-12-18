@@ -893,6 +893,37 @@ def test_legacy_local_config_is_read_without_writing_and_cli_still_imports(
     assert not [p for p in tmp_path.iterdir() if p.name != "config.yaml"]
 
 
+def test_probe_memo_rejects_recycled_client_id(monkeypatch):
+    import gc
+    import weakref
+
+    class Client:
+        pass
+
+    # Reproduce address reuse deterministically across Python allocators.
+    monkeypatch.setattr(emb, "id", lambda _: 7, raising=False)
+    key = ("corpus_meta", "pin")
+    writer = Client()
+    owner = weakref.ref(writer)
+    emb.remember_probe_verified(key, writer)
+    assert emb.probe_is_verified(key, writer)
+    del writer
+    gc.collect()
+    assert owner() is None
+
+    reader = Client()
+    assert not emb.probe_is_verified(key, reader)
+    emb.remember_probe_verified(key, reader)
+    assert emb.probe_is_verified(key, reader)
+
+
+def test_probe_memo_revalidates_client_without_key_or_weakref():
+    client = object()
+    key = ("semantic_meta", "pin")
+    emb.remember_probe_verified(key, client)
+    assert not emb.probe_is_verified(key, client)
+
+
 def test_probe_memo_distinguishes_metadata_tables(tmp_path):
     """The same file/config/model/probe in two spaces must not share a memo entry."""
     db_path = tmp_path / "two-spaces.duckdb"
