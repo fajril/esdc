@@ -1,6 +1,7 @@
 """Cache revision, writer invalidation and DuckDB eligibility contracts."""
 
 import os
+import sqlite3
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -62,6 +63,21 @@ def test_revision_tracks_creation_writes_and_replacement(tmp_path, suffix):
     assert restored != edited
     path.unlink()
     assert data_revision(db) != restored
+
+
+def test_sqlite_reader_keeps_revision_but_committed_wal_frames_change_it(tmp_path):
+    db = tmp_path / "source.sqlite"
+    with closing(sqlite3.connect(db)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("CREATE TABLE items(id)")
+    clean = data_revision(db)
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as reader:
+        assert reader.execute("SELECT * FROM items").fetchall() == []
+        assert data_revision(db) == clean
+        with closing(sqlite3.connect(db)) as writer:
+            writer.execute("INSERT INTO items VALUES (1)")
+            writer.commit()
+            assert data_revision(db) != clean
 
 
 def test_open_duckdb_wal_invalidates_without_checkpoint(tmp_path):

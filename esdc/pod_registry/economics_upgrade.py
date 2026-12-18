@@ -81,6 +81,36 @@ def _legacy_columns(contract, table: str) -> tuple[str, ...]:
     return tuple(expected)
 
 
+def _foreign_key_blockers(conn: sqlite3.Connection) -> tuple[str, ...]:
+    """Diagnose dangling rows and invalid definitions, including empty tables."""
+    try:
+        if conn.execute("PRAGMA main.foreign_key_check").fetchone() is None:
+            return ()
+    except sqlite3.DatabaseError:
+        # A reference to a retired column aborts the global pragma before it
+        # returns rows. Inspect each child so the operator sees all blockers.
+        pass
+    errors: list[str] = []
+    for name in sorted(_table_names(conn)):
+        try:
+            violation = conn.execute(
+                f"PRAGMA main.foreign_key_check({_quote(name)})"
+            ).fetchone()
+        except sqlite3.DatabaseError as exc:
+            errors.append(f"{name}: {exc}")
+        else:
+            if violation is not None:
+                errors.append(
+                    f"{name}: foreign key violation referencing {violation[2]}"
+                )
+    details = "; ".join(errors) or "global foreign key check failed"
+    return (
+        f"SQLite foreign key check failed: {details}. Review dependent tables "
+        "and restore referential integrity on a verified backup before upgrading. "
+        "No application table will be removed automatically.",
+    )
+
+
 def inspect_economics_upgrade(
     conn: sqlite3.Connection,
 ) -> EconomicsUpgradeReport:
@@ -171,6 +201,10 @@ def inspect_economics_upgrade(
             )
         return EconomicsUpgradeReport(status="current")
     if parsed_contract_version == 1:
+        # This check belongs before both preview and apply. Do not run a full
+        # database scan on ordinary opens of a current registry.
+        if issues := _foreign_key_blockers(conn):
+            return EconomicsUpgradeReport(status="blocked", blockers=issues)
         pending = ECONOMICS_RENAMES if legacy else ()
         return EconomicsUpgradeReport(
             status="upgrade_required", renames=tuple(pending)

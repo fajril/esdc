@@ -50,10 +50,14 @@ def _generation(path: Path) -> bytes:
     return token
 
 
-def _signature(path: Path) -> tuple[int, ...] | None:
+def _signature(path: Path, *, sqlite_wal: bool = False) -> tuple[int, ...] | None:
     try:
         st = path.stat()
     except FileNotFoundError:
+        return None
+    # The first mode=ro connection can create an empty SQLite WAL. It holds
+    # no frames and has the same visible contents as an absent sidecar.
+    if sqlite_wal and st.st_size == 0:
         return None
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
@@ -73,7 +77,7 @@ def data_revision(db_path: str | Path | None = None) -> str:
             os.path.normcase(path),
             _signature(path),
             _signature(Path(f"{path}.wal")),
-            _signature(Path(f"{path}-wal")),
+            _signature(Path(f"{path}-wal"), sqlite_wal=True),
             _generation(path),
             _local_generations.get(path),
         )

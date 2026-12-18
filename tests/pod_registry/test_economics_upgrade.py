@@ -393,6 +393,29 @@ def test_upgrade_joins_outer_transaction(tmp_path: Path) -> None:
         conn.close()
 
 
+def test_preview_refuses_even_empty_legacy_foreign_keys(tmp_path: Path) -> None:
+    inspect, apply, refused, _ = _api()
+    path = tmp_path / "legacy.sqlite"
+    _build_registry(path)
+    conn = _connect(path)
+    try:
+        conn.execute("CREATE TABLE project_pod(pod_id INTEGER REFERENCES m_pod(id))")
+        conn.execute('CREATE TABLE "legacy note"(ref TEXT REFERENCES m_pod(old_id))')
+        conn.commit()
+        before = _dump(path)
+        report = inspect(conn)
+        assert report.status == "blocked"
+        assert "project_pod" in str(report.blockers)
+        assert "legacy note" in str(report.blockers)
+        assert not report.renames
+        with pytest.raises(refused, match="foreign key"):
+            apply(conn)
+        assert _dump(path) == before
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+
+
 def test_upgraded_registry_opens_and_serves_new_economics_names(
     tmp_path: Path,
 ) -> None:
