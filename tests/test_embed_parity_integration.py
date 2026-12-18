@@ -6,13 +6,16 @@ qualified by its own consistency — batch order and per-text agreement — and 
 the probe stored in the index, which is the only proof that it serves the model
 the stored vectors came from.
 
-Skipped unless ESDC_EMBEDDING_HOST is set. This is the procedure for qualifying
-a service before pointing a corpus at it:
+Skipped unless ESDC_EMBEDDING_HOST is set. First assign a connection and
+model to the Embeddings task. The overrides below require an OpenAI-compatible
+connection. Include the end-to-end test to build a temporary synthetic index:
 
     ESDC_EMBEDDING_HOST=http://localhost:8889/v1 \
     ESDC_EMBEDDING_BACKEND=openai \
     ESDC_EMBEDDING_MODEL=Qwen3-Embedding-0.6B-8bit \
-    .venv/bin/pytest tests/test_embed_parity_integration.py -v
+    ESDC_RUN_INTEGRATION=1 \
+    .venv/bin/pytest -v tests/test_embed_parity_integration.py \
+        tests/integration/test_semantic_search_integration.py::test_end_to_end_semantic_search
 
 The first text is PROBE_TEXT, so the run also shows what the probe check would
 say about this service.
