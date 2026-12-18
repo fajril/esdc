@@ -7,9 +7,8 @@ All public APIs from the original domain_knowledge.py are re-exported here for
 backward compatibility.
 """
 
-# =============================================================================
-# Tables Module
-# =============================================================================
+from typing import TYPE_CHECKING
+
 # =============================================================================
 # Columns Module
 # =============================================================================
@@ -62,11 +61,6 @@ from .functions import (
     resolve_concept,
     should_use_risked_columns,
 )
-
-# =============================================================================
-# KSMI Graph Module (LadybugDB)
-# =============================================================================
-from .ksmi_graph_manager import KSMIGraphManager
 
 # =============================================================================
 # KSMI Loader Module
@@ -137,6 +131,9 @@ from .uncertainty import (
 # =============================================================================
 # Public API
 # =============================================================================
+if TYPE_CHECKING:
+    from .ksmi_graph_manager import KSMIGraphManager
+
 __all__ = [
     # Problems
     "PROBLEM_CLUSTERS",
@@ -225,3 +222,11 @@ __all__ = [
     "KGSchema",
     "QueryPatternMatcher",
 ]
+
+
+def __getattr__(name: str):
+    if name == "KSMIGraphManager":
+        from .ksmi_graph_manager import KSMIGraphManager
+
+        return KSMIGraphManager
+    raise AttributeError(name)

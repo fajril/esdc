@@ -8,7 +8,7 @@ import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, ClassVar, cast
 
 import yaml
 
@@ -35,6 +35,7 @@ SENSITIVE_KEYS = frozenset({"api_key"})
 
 ENUM_CHOICES: dict[str, list[str]] = {
     "tool_format": ["native", "markdown", "auto"],
+    "iris.graph_backend": ["ladybug", "shadow", "sqlite"],
     "logging.level": ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
     "logging.server.level": ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
     "logging.agent.level": ["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"],
@@ -79,6 +80,11 @@ KEY_DESCRIPTIONS: dict[str, str] = {
     "models.metadata.mode": "Metadata extraction task mode",
     "models.cleanup.mode": "Text cleanup task mode",
     "cache.sql_ttl": "SQL cache time-to-live in seconds",
+    "iris.composite_routing": "Combine procedures for multi-part questions",
+    "iris.compiled_domain": "Use indexed domain rules and terminology",
+    "iris.document_navigation": "Enable document section and page navigation",
+    "iris.section_learning": "Extract knowledge from each document section",
+    "iris.graph_backend": "Entity graph reader (shadow compares both readers)",
     "logging.level": "Global logging level",
     "logging.file.enabled": "Enable logging to file",
     "logging.file.path": "Log file path",
@@ -138,6 +144,13 @@ APPLICATION_SECTIONS: dict[str, list[str]] = {
 }
 
 ADVANCED_SECTIONS: dict[str, list[str]] = {
+    "IRIS": [
+        "iris.composite_routing",
+        "iris.compiled_domain",
+        "iris.document_navigation",
+        "iris.section_learning",
+        "iris.graph_backend",
+    ],
     "Corpus processing": [
         "tool_format",
         "semantic_search.embedding_batch_size",
@@ -305,6 +318,7 @@ class Config:
                 "semantic_search": {
                     "embedding_batch_size": 100,  # Number of embeddings per batch (10-500)  # noqa: E501
                 },
+                "iris": dict(cls.IRIS_DEFAULTS),
                 "corpus": {
                     key: value
                     for key, value in cls.CORPUS_DEFAULTS.items()
@@ -1209,6 +1223,34 @@ class Config:
         "ollama": "ollama",
     }
 
+    IRIS_DEFAULTS: ClassVar[dict[str, Any]] = {
+        "composite_routing": True,
+        "compiled_domain": True,
+        "document_navigation": True,
+        "section_learning": True,
+        "graph_backend": "ladybug",
+    }
+
+    @classmethod
+    def get_iris_config(cls) -> dict[str, Any]:
+        """Return validated, independently reversible chat and corpus options."""
+        config = (cls._load_config() or {}).get("iris", {})
+        if not isinstance(config, Mapping):
+            raise ValueError("iris must be a mapping of settings")
+        options = dict(cls.IRIS_DEFAULTS)
+        for key in options.keys() & config.keys():
+            options[key] = cls._iris_value(key, config[key])
+        return options
+
+    @classmethod
+    def _iris_value(cls, key: str, value: Any) -> Any:
+        if key == "graph_backend":
+            if value not in ("ladybug", "shadow", "sqlite"):
+                raise ValueError("iris.graph_backend must be ladybug, shadow or sqlite")
+        elif not isinstance(value, bool):
+            raise ValueError(f"iris.{key} must be true or false")
+        return value
+
     CORPUS_DEFAULTS = {
         "chunk_size": 3000,  # max chars per chunk (~750 tokens)
         "chunk_overlap": 300,  # chars carried over between chunks
@@ -1414,6 +1456,7 @@ class Config:
             "semantic_search": {
                 "embedding_batch_size": 100,
             },
+            "iris": dict(cls.IRIS_DEFAULTS),
             "corpus": dict(cls.CORPUS_DEFAULTS),
             "phoenix": {
                 "enabled": False,
@@ -1474,7 +1517,10 @@ class Config:
 
         config = copy.deepcopy(cls._load_config() or {})
         for key, value in values.items():
-            cls._set_flat_value(config, key, cls._coerce_value(key, value))
+            value = cls._coerce_value(key, value)
+            if key.startswith("iris.") and key[5:] in cls.IRIS_DEFAULTS:
+                value = cls._iris_value(key[5:], value)
+            cls._set_flat_value(config, key, value)
         cls._save_config(config)
 
     @classmethod
@@ -1573,6 +1619,10 @@ class Config:
             "models.rerank.enabled",
             "corpus.rerank",
             "corpus.query_instruct",
+            "iris.composite_routing",
+            "iris.compiled_domain",
+            "iris.document_navigation",
+            "iris.section_learning",
             "phoenix.enabled",
         }
     )

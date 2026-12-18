@@ -119,7 +119,13 @@ class KSMIGraphManager:
                     seen_codes.add(code)
                     r["source_table"] = table
                     all_results.append(r)
-        all_results.sort(key=lambda x: x.get("score", 0), reverse=True)
+        all_results.sort(
+            key=lambda x: (
+                x["code"].casefold() == query.strip().casefold(),
+                x.get("score", 0),
+            ),
+            reverse=True,
+        )
         return all_results
 
     def traverse(self, entity_code: str, rel_type: str) -> list[dict[str, Any]]:
@@ -268,9 +274,6 @@ class KSMIGraphManager:
         level-by-level table of allowed targets. Optionally highlights
         one source level with a marker for visual focus.
 
-        A1 and A2 (Abandoned absorbing states) are always included even
-        if they are not stored as ProjectLevel nodes in the graph.
-
         Args:
             highlight: Optional level code to mark (e.g., "E3").
 
@@ -285,10 +288,6 @@ class KSMIGraphManager:
         matrix: dict[str, set[str]] = defaultdict(set)
         for t in transitions:
             matrix[t["from"]].add(t["to"])
-
-        for absorbing in ("A1", "A2"):
-            if absorbing not in matrix:
-                matrix[absorbing].add(absorbing)
 
         def sort_key(code: str) -> tuple[int, int]:
             if code.startswith("E"):

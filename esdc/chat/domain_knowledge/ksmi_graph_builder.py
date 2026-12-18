@@ -12,12 +12,15 @@ from __future__ import annotations
 import contextlib
 import logging
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import ladybug as lb
 import yaml
 
 from esdc.chat.domain_knowledge.graph_search import GraphSearch, SearchIndex
+from esdc.chat.domain_knowledge.ksmi_loader import project_levels
+
+if TYPE_CHECKING:
+    import ladybug as lb
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +101,8 @@ class KSMIGraphBuilder:
         path = Path(schema_path) if schema_path else _SCHEMA_PATH
         with open(path) as f:
             schema = yaml.safe_load(f)
+
+        import ladybug as lb
 
         self._db = lb.Database(":memory:")
         self._conn = lb.Connection(self._db)
@@ -254,15 +259,13 @@ class KSMIGraphBuilder:
 
     def _create_project_levels(self, schema: dict[str, Any]) -> None:
         assert self._conn is not None
-        pl = schema.get("ProjectLevel", {})
-        level_keys = [k for k in pl if isinstance(pl[k], dict) and "code" in pl[k]]
         count = 0
-        for lk in level_keys:
-            ld = pl[lk]
+        for ld in project_levels(schema).values():
             code = ld.get("code", "")
             name = ld.get("name", "")
-            is_pod = ld.get("is_pod_approved", False)
-            is_pse = ld.get("is_pse_approved", False)
+            flags = {True: "true", False: "false", None: "NULL"}
+            is_pod = flags[ld.get("is_pod_approved")]
+            is_pse = flags[ld.get("is_pse_approved")]
             proj_class = ld.get("project_classification", "")
             definition = self._cypher_escape((ld.get("definition") or "")[:1000])
             rule_note = self._cypher_escape((ld.get("rule_note") or "")[:500])
@@ -271,8 +274,8 @@ class KSMIGraphBuilder:
                     f"CREATE (l:ProjectLevel "
                     f"{{code: '{self._cypher_escape(code)}', "
                     f"name: '{self._cypher_escape(name)}', "
-                    f"is_pod_approved: {'true' if is_pod else 'false'}, "
-                    f"is_pse_approved: {'true' if is_pse else 'false'}, "
+                    f"is_pod_approved: {is_pod}, "
+                    f"is_pse_approved: {is_pse}, "
                     f"project_classification: "
                     f"'{self._cypher_escape(proj_class)}', "
                     f"definition: '{definition}', "
@@ -518,7 +521,7 @@ class KSMIGraphBuilder:
     def _link_framework_to_levels(self, schema: dict[str, Any]) -> None:
         assert self._conn is not None
         fw_code = "KSMI"
-        pl = schema.get("ProjectLevel", {})
+        pl = project_levels(schema)
         level_keys = [k for k in pl if isinstance(pl[k], dict) and "code" in pl[k]]
         count = 0
         for lk in level_keys:

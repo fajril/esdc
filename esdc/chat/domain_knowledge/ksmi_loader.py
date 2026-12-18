@@ -103,21 +103,26 @@ def _load_schema() -> dict[str, Any]:
     return data
 
 
+def project_levels(schema: dict) -> dict[str, dict]:
+    """Include terminal categories without classifying them as resources."""
+    levels = {
+        key: value
+        for key, value in schema.get("ProjectLevel", {}).items()
+        if isinstance(value, dict) and "code" in value
+    }
+    abandoned = schema.get("Abandoned", {})
+    for key, value in abandoned.get("sub_categories", {}).items():
+        levels[key] = {
+            "project_classification": "Abandoned",
+            "is_pod_approved": abandoned.get("is_pod_approved"),
+            "is_pse_approved": abandoned.get("is_pse_approved"),
+            **value,
+        }
+    return levels
+
+
 def _get_level_keys() -> list[str]:
-    """Return all project level keys from ProjectLevel section."""
-    schema = _load_schema()
-    project_level = schema.get("ProjectLevel", {})
-    return [
-        k
-        for k in project_level
-        if k != "name"
-        and k != "definition_code"
-        and k != "aliases"
-        and k != "description"
-        and not k.startswith("_")
-        and isinstance(project_level[k], dict)
-        and "code" in project_level[k]
-    ]
+    return list(project_levels(_load_schema()))
 
 
 def _format_level_summary(level_data: dict, code: str) -> str:
@@ -169,16 +174,9 @@ def _format_wap_constraints(constraints: list) -> str:
     lines = ["### WAP Constraints"]
     for c in constraints:
         if isinstance(c, dict):
-            code = c.get("code", "")
+            code = c.get("from_level", "")
             name = c.get("name", "")
-            max_wap = c.get("max_wap_without_groovy")
-            max_wap_g = c.get("max_wap_with_groovy")
-            dest = c.get("destination_after", "")
-            lines.append(
-                f"  {code} ({name}): max {max_wap} WAP"
-                f"{' (' + str(max_wap_g) + ' with GROOVY)' if max_wap_g else ''}"
-                f"{', then → ' + dest if dest else ''}"
-            )
+            lines.append(f"  {code} ({name}): {c['description']}")
     return "\n".join(lines)
 
 
@@ -255,7 +253,7 @@ def _retrieve_entity(schema: dict[str, Any], entity: str) -> str:
             return _format_entity(key, inner)
 
     level_keys = _get_level_keys()
-    project_level = schema.get("ProjectLevel", {})
+    project_level = project_levels(schema)
     for lk in level_keys:
         ld = project_level[lk]
         if _ci_match(ld.get("code", ""), entity_norm) or _ci_in(
@@ -314,11 +312,8 @@ def _entity_not_found(entity: str) -> str:
     schema = _load_schema()
     top_level = sorted(k for k in schema if isinstance(schema[k], dict))
     level_keys = _get_level_keys()
-    level_codes = [
-        schema["ProjectLevel"][lk]["code"]
-        for lk in level_keys
-        if lk in schema.get("ProjectLevel", {})
-    ]
+    levels = project_levels(schema)
+    level_codes = [levels[lk]["code"] for lk in level_keys]
     return (
         f"Entity '{entity}' not found in KSMI schema.\n\n"
         f"Available top-level sections: {', '.join(top_level)}\n"
@@ -473,7 +468,7 @@ def _format_level_detail(level_data: dict) -> str:
 
 def _format_levels_summary(schema: dict) -> str:
     """Format a concise summary table of all project levels."""
-    project_level = schema.get("ProjectLevel", {})
+    project_level = project_levels(schema)
     level_keys = _get_level_keys()
 
     lines = ["### Project Maturity Levels (E0–X6, A1–A2)", ""]
@@ -489,7 +484,7 @@ def _format_levels_summary(schema: dict) -> str:
 
 def _format_level_details(schema: dict) -> str:
     """Format full details of all project levels."""
-    project_level = schema.get("ProjectLevel", {})
+    project_level = project_levels(schema)
     level_keys = _get_level_keys()
 
     lines = ["### Project Level Details", ""]
@@ -517,7 +512,7 @@ def _format_transition_rules(data: dict) -> str:
         rm = matrix if "description" not in matrix else matrix
         lines.append(_format_reachability(rm))
 
-    wap = data.get("wap_constraints")
+    wap = data.get("wap_constraints", {}).get("constraints")
     if wap and isinstance(wap, list):
         lines.append("")
         lines.append(_format_wap_constraints(wap))

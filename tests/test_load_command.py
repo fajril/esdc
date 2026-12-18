@@ -147,6 +147,7 @@ class TestLoadSchemaParser:
             load_schema_from_yaml(path)
 
     def test_loaded_schema_graph_builds_metadata_edges(self, tmp_path):
+        pytest.importorskip("ladybug")
         path = _write_schema(
             tmp_path / "schema.yaml",
             columns=[
