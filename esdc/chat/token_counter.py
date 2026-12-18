@@ -2,15 +2,22 @@
 # esdc/chat/token_counter.py
 
 # Standard library
+import hashlib
+import json
+import os
+import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 
 # Third-party
-from langchain_core.messages import AIMessage, AnyMessage
+from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 
 TOKEN_CHARS_PER_TOKEN = 4
+_TOKEN_CACHE_LIMIT = 2048
+_TOKEN_CHUNK_CHARS = 512
 
 TokenCountSource = Literal[
     "provider_usage",
@@ -21,6 +28,13 @@ TokenCountConfidence = Literal["exact", "estimated"]
 
 _OPENAI_FAMILY_PREFIXES = ("gpt-", "o1", "o3", "o4")
 _OPENAI_FAMILY_MARKERS = ("openai/", "chatgpt")
+
+# tiktoken_ext.openai_public verifies these SHA-256s and re-downloads missing
+# or damaged files synchronously. Check before asking it to load a vocabulary.
+_VOCAB_HASHES = {
+    "o200k_base": "446a9538cb6c348e3516120d7c08b09f57c36495e2acfffe59a5bf8b0cfb1a2d",
+    "cl100k_base": "223921b76ee99bde995b7ff738513eef100fb51d18c93597a113bcffe865b2a7",
+}
 
 
 @dataclass(frozen=True)
@@ -106,33 +120,73 @@ def _is_openai_tokenizer_candidate(
     return False
 
 
+def _cached_vocabulary(name: str) -> bool:
+    """Match tiktoken.load's cache layout, including disabled caching."""
+    directory = os.getenv("TIKTOKEN_CACHE_DIR", os.getenv("DATA_GYM_CACHE_DIR"))
+    if directory is None:
+        directory = os.path.join(tempfile.gettempdir(), "data-gym-cache")
+    if not directory or name not in _VOCAB_HASHES:
+        return False
+    url = f"https://openaipublic.blob.core.windows.net/encodings/{name}.tiktoken"
+    key = hashlib.sha1(url.encode(), usedforsecurity=False).hexdigest()
+    try:
+        with (Path(directory) / key).open("rb") as f:
+            data = f.read(4 * 1024 * 1024)
+    except OSError:
+        return False
+    return hashlib.sha256(data).hexdigest() == _VOCAB_HASHES[name]
+
+
 @lru_cache(maxsize=8)
 def _get_tiktoken_encoding(model: str):
+    """Use only loaded or locally provisioned encodings during preflight."""
     import tiktoken
+    from tiktoken.registry import ENCODINGS
 
     try:
-        return tiktoken.encoding_for_model(model)
-    except Exception:
-        try:
-            return tiktoken.get_encoding("o200k_base")
-        except Exception:
-            return tiktoken.get_encoding("cl100k_base")
+        name = tiktoken.encoding_name_for_model(model)
+    except KeyError:
+        name = "o200k_base"
+    for candidate in dict.fromkeys((name, "o200k_base", "cl100k_base")):
+        if candidate in ENCODINGS:
+            return ENCODINGS[candidate]
+        if _cached_vocabulary(candidate):
+            try:
+                return tiktoken.get_encoding(candidate)
+            except (LookupError, OSError, ValueError):
+                continue
+    return None
 
 
 def _tiktoken_count(text: str, model: str | None) -> int | None:
     """Count text with tiktoken, returning None if it cannot be used."""
     try:
         encoding = _get_tiktoken_encoding(model or "")
-    except ImportError:
+    except (ImportError, OSError, ValueError):
         return None
-    return len(encoding.encode(text))
+    if encoding is None:
+        return None
+    # Bound BPE work on long unbroken strings. Treat special token literals in
+    # documents and user input as ordinary text, even for OpenAI models.
+    if len(text) <= _TOKEN_CHUNK_CHARS:
+        return len(encoding.encode_ordinary(text))
+
+    @lru_cache(maxsize=16)
+    def count_chunk(chunk: str) -> int:
+        return len(encoding.encode_ordinary(chunk))
+
+    return sum(
+        count_chunk(text[i : i + _TOKEN_CHUNK_CHARS])
+        for i in range(0, len(text), _TOKEN_CHUNK_CHARS)
+    )
 
 
 def _heuristic_count(text: str) -> int:
-    """Cheap fallback: roughly four characters per token."""
-    if not text:
-        return 0
-    return len(text) // TOKEN_CHARS_PER_TOKEN
+    """Estimate ASCII text at four characters/token, allowing for multibyte text."""
+    count = len(text) // TOKEN_CHARS_PER_TOKEN
+    if not text.isascii():
+        count += len(text.encode("utf-8", errors="replace")) - len(text)
+    return count
 
 
 def estimate_text_tokens(
@@ -140,20 +194,98 @@ def estimate_text_tokens(
     provider_type: str | None = None,
     model: str | None = None,
     base_url: str | None = None,
+    *,
+    token_cache: dict[str, int] | None = None,
 ) -> int:
     """Estimate tokens for a text string using the best safe local strategy.
 
     ``base_url`` is accepted as an extension point for future Ollama HTTP
     ``/tokenize`` support. v1 avoids network calls during preflight counting.
+    Pass the same request-local ``token_cache`` across rounds to encode only
+    changed text. Keys are digests so graph metadata never contains prompt text.
     """
     del base_url
+    if not text:
+        return 0
+    digest = None
+    if token_cache is not None:
+        key = hashlib.sha256(repr((provider_type, model)).encode())
+        key.update(text.encode("utf-8", errors="surrogatepass"))
+        digest = key.hexdigest()
+        if digest in token_cache:
+            return token_cache[digest]
 
+    count = None
     if _is_openai_tokenizer_candidate(provider_type, model):
         count = _tiktoken_count(text, model)
-        if count is not None:
-            return count
+    if count is None:
+        count = _heuristic_count(text)
+    if token_cache is not None and digest is not None:
+        if len(token_cache) >= _TOKEN_CACHE_LIMIT:
+            token_cache.pop(next(iter(token_cache)))
+        token_cache[digest] = count
+    return count
 
-    return _heuristic_count(text)
+
+def estimate_schema_tokens(
+    schemas: Sequence[dict[str, Any]] | str,
+    provider_type: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    *,
+    token_cache: dict[str, int] | None = None,
+) -> int:
+    """Estimate the bound schemas, accepting pre-serialized JSON for reuse."""
+    if not schemas or schemas == "[]":
+        return 0
+    text = (
+        schemas
+        if isinstance(schemas, str)
+        else json.dumps(schemas, ensure_ascii=False, separators=(",", ":"))
+    )
+    return estimate_text_tokens(
+        text, provider_type, model, base_url, token_cache=token_cache
+    )
+
+
+def estimate_request_message_tokens(
+    message: AnyMessage,
+    *,
+    provider_type: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    token_cache: dict[str, int] | None = None,
+) -> int:
+    """Count a model-bound message including framing and tool metadata.
+
+    Keep this separate from the content-only estimator used by the TUI.
+    Provider usage describes a previous invocation and cannot account for
+    changed tools, system instructions or results added since then.
+    """
+    content = message.content
+    if not isinstance(content, str):
+        content = json.dumps(content, ensure_ascii=False, default=str)
+    fields = dict(message.additional_kwargs)
+    if message.name:
+        fields["name"] = message.name
+    if isinstance(message, AIMessage) and message.tool_calls:
+        # LangChain also stores the same calls in raw provider format.
+        fields["tool_calls"] = message.tool_calls
+    if isinstance(message, ToolMessage):
+        fields["tool_call_id"] = message.tool_call_id
+
+    tokens = 4 + estimate_text_tokens(
+        content, provider_type, model, base_url, token_cache=token_cache
+    )
+    if fields:
+        tokens += estimate_text_tokens(
+            json.dumps(fields, ensure_ascii=False, default=str),
+            provider_type,
+            model,
+            base_url,
+            token_cache=token_cache,
+        )
+    return tokens
 
 
 def estimate_messages_tokens(
@@ -186,51 +318,36 @@ def estimate_messages_tokens(
     )
 
 
-def _usage_from_mapping(usage: dict[str, Any]) -> TokenUsage | None:
-    """Normalize common provider usage mapping shapes."""
-    input_tokens = _first_non_none(
-        _as_int(usage.get("input_tokens")),
-        _as_int(usage.get("prompt_tokens")),
-        _as_int(usage.get("prompt_eval_count")),
-    )
-    output_tokens = _first_non_none(
-        _as_int(usage.get("output_tokens")),
-        _as_int(usage.get("completion_tokens")),
-        _as_int(usage.get("eval_count")),
-    )
-    total_tokens = _as_int(usage.get("total_tokens"))
-
-    if total_tokens is None and input_tokens is not None and output_tokens is not None:
-        total_tokens = input_tokens + output_tokens
-
-    if total_tokens is None:
-        return None
-
-    return TokenUsage(
-        input_tokens=input_tokens or 0,
-        output_tokens=output_tokens or 0,
-        total_tokens=total_tokens,
-        source="provider_usage",
-        confidence="exact",
-    )
-
-
 def _usage_from_object(usage: Any) -> TokenUsage | None:
-    """Normalize provider usage objects with attributes."""
-    if isinstance(usage, dict):
-        return _usage_from_mapping(usage)
+    """Normalize LangChain and raw provider counters, including zero counts."""
+
+    def field(name: str) -> int | None:
+        value = (
+            usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+        )
+        return _as_int(value)
 
     input_tokens = _first_non_none(
-        _as_int(getattr(usage, "input_tokens", None)),
-        _as_int(getattr(usage, "prompt_tokens", None)),
-        _as_int(getattr(usage, "prompt_eval_count", None)),
+        field("input_tokens"),
+        field("prompt_tokens"),
+        field("prompt_eval_count"),
+        field("prompt_token_count"),
+        field("promptTokenCount"),
     )
     output_tokens = _first_non_none(
-        _as_int(getattr(usage, "output_tokens", None)),
-        _as_int(getattr(usage, "completion_tokens", None)),
-        _as_int(getattr(usage, "eval_count", None)),
+        field("output_tokens"), field("completion_tokens"), field("eval_count")
     )
-    total_tokens = _as_int(getattr(usage, "total_tokens", None))
+    if output_tokens is None:
+        candidates = _first_non_none(
+            field("candidates_token_count"), field("candidatesTokenCount")
+        )
+        if candidates is not None:
+            output_tokens = candidates + (
+                field("thoughts_token_count") or field("thoughtsTokenCount") or 0
+            )
+    total_tokens = _first_non_none(
+        field("total_tokens"), field("total_token_count"), field("totalTokenCount")
+    )
 
     if total_tokens is None and input_tokens is not None and output_tokens is not None:
         total_tokens = input_tokens + output_tokens
@@ -260,6 +377,9 @@ def extract_usage_from_message(message: Any) -> TokenUsage | None:
         usage = (
             response_metadata.get("usage")
             or response_metadata.get("Usage")
+            or response_metadata.get("token_usage")
+            or response_metadata.get("usage_metadata")
+            or response_metadata.get("usageMetadata")
             or response_metadata
         )
         normalized = _usage_from_object(usage)

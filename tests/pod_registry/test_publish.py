@@ -453,14 +453,13 @@ def test_caches_are_invalidated_only_after_a_successful_publication(
     monkeypatch.setattr(chat_tools, "reset_sql_cache", lambda: calls.append("sql"))
     monkeypatch.setattr(chat_tools, "invalidate_tool_cache", lambda: calls.append("tool"))
 
-    report = publish_pod_registry(source, target)
+    report = publish_pod_registry(source)
     assert report.projection_error is None
+    assert target.is_file()
     assert calls == ["sql", "tool"]
 
     calls.clear()
-    rejected = publish_pod_registry(
-        _old_shaped_source(tmp_path / "old-shaped.sqlite"), target
-    )
+    rejected = publish_pod_registry(_old_shaped_source(tmp_path / "old-shaped.sqlite"))
     assert rejected.projection_error is not None
     assert calls == []
 

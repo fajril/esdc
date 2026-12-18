@@ -200,7 +200,8 @@ def _invalidate_analytical_caches() -> None:
 
     for invalidate in (invalidate_sql_cache, invalidate_tool_cache):
         try:
-            invalidate()
+            if invalidate() is False:
+                raise RuntimeError(f"{invalidate.__name__}: disk cache cleanup failed")
         except BaseException as exc:
             failures.append(exc)
     if failures:

@@ -425,7 +425,7 @@ class TestPromptFormatting:
 
         formatted = format_classification_for_prompt(classification)
 
-        assert "resolve_spatial" in formatted
+        assert "spatial_resolver" in formatted
 
     def test_document_formatting(self):
         """Test formatting of DOCUMENT classification."""
@@ -440,9 +440,9 @@ class TestPromptFormatting:
 
         formatted = format_classification_for_prompt(classification)
 
-        assert "search_documents" in formatted
+        assert "document_search" in formatted
         assert "DO NOT call entity_resolver" in formatted
-        assert "read_document" in formatted
+        assert "document_reader" in formatted
 
     def test_year_transition_formatting(self):
         """Test formatting of year transition classification."""

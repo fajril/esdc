@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 
-def test_chat_import_writes_log_under_isolated_config_dir(tmp_path: Path) -> None:
+def test_chat_session_writes_log_under_isolated_config_dir(tmp_path: Path) -> None:
     config_dir = tmp_path / "config"
     env = os.environ.copy()
     env.update(
@@ -17,12 +17,17 @@ def test_chat_import_writes_log_under_isolated_config_dir(tmp_path: Path) -> Non
             "ESDC_LOG_LEVEL": "WARNING",
         }
     )
-    code = (
-        "import logging; "
-        "from esdc.chat.app import log_file; "
-        "logging.getLogger('esdc.chat').warning('isolated log check'); "
-        "print(log_file)"
-    )
+    code = """
+import logging
+from esdc.chat.app import chat_logging
+from esdc.configs import Config
+
+assert not (Config.get_config_dir() / "logs" / "esdc_chat.log").exists()
+logger = logging.getLogger("esdc.chat")
+with chat_logging():
+    logger.warning("isolated log check")
+    print(logger.handlers[0].baseFilename)
+"""
 
     result = subprocess.run(
         [sys.executable, "-c", code],

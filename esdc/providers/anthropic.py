@@ -3,6 +3,7 @@
 # Standard library
 import logging
 import time
+from contextlib import closing
 from typing import Any
 
 # Third-party
@@ -10,6 +11,7 @@ from langchain_anthropic import ChatAnthropic
 
 # Local
 from esdc.providers.base import Provider, ProviderConfig
+from esdc.providers.metadata import active_build, metadata_timeout
 
 logger = logging.getLogger(__name__)
 
@@ -38,13 +40,16 @@ class AnthropicProvider(Provider):
                 return 0
             import anthropic as anthropic_lib  # optional dep
 
-            client = anthropic_lib.Anthropic(api_key=api_key)
-            for m in client.models.list():
-                if model in m.id or m.id in model:
-                    val = getattr(m, "max_input_tokens", 0) or 0
-                    if val > 0:
-                        logger.debug("Anthropic API context length: %s = %d", m.id, val)
-                        return int(val)
+            client = anthropic_lib.Anthropic(
+                api_key=api_key,
+                base_url=base_url,
+                timeout=metadata_timeout(),
+                max_retries=0,
+            )
+            with closing(client):
+                for m in client.models.list():
+                    if model == m.id:
+                        return int(getattr(m, "max_input_tokens", 0) or 0)
         except Exception:
             pass
         return 0
@@ -113,7 +118,27 @@ class AnthropicProvider(Provider):
             temperature=temperature,
             **kwargs,
         )
-        val = cls.get_actual_context_length(model, api_key=api_key)
+        if active_build.get() is not None:
+            import anthropic
+
+            # LangChain caches the default httpx transports globally. Populate
+            # its two cached properties with independently owned SDK clients.
+            params = llm._client_params
+            sync, async_ = {}, {}
+            if llm.anthropic_proxy:
+                sync["http_client"] = anthropic.DefaultHttpxClient(
+                    proxy=llm.anthropic_proxy
+                )
+                async_["http_client"] = anthropic.DefaultAsyncHttpxClient(
+                    proxy=llm.anthropic_proxy
+                )
+            object.__setattr__(llm, "_client", anthropic.Anthropic(**params, **sync))
+            object.__setattr__(
+                llm, "_async_client", anthropic.AsyncAnthropic(**params, **async_)
+            )
+        val = cls.get_actual_context_length(
+            model, api_key=api_key, base_url=kwargs.get("base_url")
+        )
         llm._esdc_context_length = val  # type: ignore[attr-defined]
         return llm
 

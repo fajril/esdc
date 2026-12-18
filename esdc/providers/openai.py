@@ -9,11 +9,13 @@ from typing import Any
 from langchain_openai import ChatOpenAI
 from openai import OpenAI
 
-logger = logging.getLogger(__name__)
-
 # Local
-from esdc.auth import is_token_expired, start_oauth_flow  # noqa: E402
-from esdc.providers.base import Provider, ProviderConfig  # noqa: E402
+from esdc.auth import is_token_expired, start_oauth_flow
+from esdc.providers.base import Provider, ProviderConfig
+from esdc.providers.clients import openai_chat
+from esdc.providers.metadata import active_build
+
+logger = logging.getLogger(__name__)
 
 
 def _persist_refreshed_oauth(provider_name: str, oauth: dict[str, Any]) -> None:
@@ -41,6 +43,27 @@ def _persist_refreshed_oauth(provider_name: str, oauth: dict[str, Any]) -> None:
             provider_name,
             exc_info=True,
         )
+
+
+def _refresh_if_expired(config: ProviderConfig) -> None:
+    if not is_token_expired(config.oauth):
+        return
+
+    def refresh() -> None:
+        from esdc.auth import refresh_access_token
+
+        tokens = refresh_access_token(config.oauth.get("refresh_token", ""))
+        config.oauth.update(tokens)
+        config.oauth["expires_at"] = int(time.time()) + int(
+            tokens.get("expires_in", 3600)
+        )
+        _persist_refreshed_oauth(config.name, config.oauth)
+
+    build = active_build.get()
+    if build is None:
+        refresh()
+    else:
+        build.cache.refresh(config.name, config.oauth, refresh)
 
 
 class OpenAIProvider(Provider):
@@ -110,6 +133,7 @@ class OpenAIProvider(Provider):
         config: ProviderConfig | None = None,
         temperature: float = 0.0,
         reasoning_effort: str | None = None,
+        base_url: str | None = None,
         **kwargs,
     ) -> ChatOpenAI:
         """Create a ChatOpenAI instance.
@@ -117,6 +141,7 @@ class OpenAIProvider(Provider):
         Args:
             model: Model name (e.g. "gpt-4o-mini", "o3-mini")
             api_key: API key or OAuth access token
+            base_url: Configured OpenAI endpoint, if provided.
             config: Provider configuration (used for OAuth)
             temperature: Sampling temperature
             reasoning_effort: OpenAI reasoning effort level.
@@ -130,19 +155,8 @@ class OpenAIProvider(Provider):
         effective_api_key = api_key
 
         if config and config.oauth:
-            if not is_token_expired(config.oauth):
-                effective_api_key = config.oauth.get("access_token")
-            else:
-                from esdc.auth import refresh_access_token
-
-                refresh_token = config.oauth.get("refresh_token", "")
-                new_tokens = refresh_access_token(refresh_token)
-                config.oauth.update(new_tokens)
-                config.oauth["expires_at"] = int(time.time()) + int(
-                    new_tokens.get("expires_in", 3600)
-                )
-                effective_api_key = new_tokens.get("access_token")
-                _persist_refreshed_oauth(config.name, config.oauth)
+            _refresh_if_expired(config)
+            effective_api_key = config.oauth.get("access_token")
 
         if reasoning_effort is not None:
             kwargs["extra_body"] = {
@@ -150,10 +164,11 @@ class OpenAIProvider(Provider):
                 "reasoning_effort": reasoning_effort,
             }
 
-        llm = ChatOpenAI(
+        llm = openai_chat(
+            ChatOpenAI,
             model=model,
             api_key=effective_api_key or "",  # type: ignore[arg-type]
-            base_url=cls.BASE_URL,
+            base_url=base_url or cls.BASE_URL,
             temperature=temperature,
             **kwargs,
         )
@@ -171,18 +186,7 @@ class OpenAIProvider(Provider):
         """Test OpenAI connection."""
         try:
             if config.oauth and "access_token" in config.oauth:
-                if is_token_expired(config.oauth):
-                    from esdc.auth import refresh_access_token
-
-                    new_tokens = refresh_access_token(
-                        config.oauth.get("refresh_token", "")
-                    )
-                    config.oauth.update(new_tokens)
-                    config.oauth["expires_at"] = int(time.time()) + int(
-                        new_tokens.get("expires_in", 3600)
-                    )
-                    _persist_refreshed_oauth(config.name, config.oauth)
-
+                _refresh_if_expired(config)
                 api_key = config.oauth.get("access_token")
             elif config.api_key:
                 api_key = config.api_key

@@ -1,7 +1,34 @@
 """Tests for the chat application."""
 # tests/test_chat_app.py
 
+import logging
+
 import pytest
+
+
+@pytest.mark.parametrize("level", ["0", "WARNING"])
+def test_chat_logging_is_scoped_to_the_cli(tmp_path, monkeypatch, level):
+    from esdc.chat.app import chat_logging
+
+    monkeypatch.setenv("ESDC_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setenv("ESDC_LOG_LEVEL", level)
+    logger = logging.getLogger("esdc.chat")
+    initial = (logger.handlers.copy(), logger.propagate, logger.level)
+    disabled = logging.root.manager.disable
+    with pytest.raises(RuntimeError, match="exit"), chat_logging():
+        assert logging.root.manager.disable == disabled
+        assert not logger.propagate
+        logger.info("filtered")
+        logger.warning("visible")
+        raise RuntimeError("exit")
+    assert (logger.handlers, logger.propagate, logger.level) == initial
+    assert logging.root.manager.disable == disabled
+    path = tmp_path / "logs/esdc_chat.log"
+    if level == "0":
+        assert not path.exists()
+    else:
+        text = path.read_text()
+        assert text.count("visible") == 1 and "filtered" not in text
 
 
 class TestChatMessage:

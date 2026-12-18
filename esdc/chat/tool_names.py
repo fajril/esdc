@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import copy
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
@@ -141,19 +141,46 @@ class ToolNameMap:
         if not isinstance(message, AIMessage) or not message.tool_calls:
             return message
 
-        tool_calls: list[Any] = [
-            {**tool_call, "name": self.to_display(tool_call.get("name", ""))}
-            for tool_call in message.tool_calls
-        ]
-        return message.model_copy(update={"tool_calls": tool_calls})
+        return self._translate_calls(message, self.to_display)
+
+    @staticmethod
+    def _translate_calls(
+        message: AIMessage, translate: Callable[[str], str]
+    ) -> AIMessage:
+        """Keep provider-native copies synchronized with LangChain calls."""
+
+        def renamed(item: dict[str, Any]) -> dict[str, Any]:
+            return (
+                {**item, "name": translate(item["name"])} if item.get("name") else item
+            )
+
+        updates: dict[str, Any] = {
+            "tool_calls": [renamed(dict(c)) for c in message.tool_calls]
+        }
+        if isinstance(message.content, list):
+            updates["content"] = [
+                renamed(block)
+                if isinstance(block, dict)
+                and block.get("type") in {"tool_use", "tool_call", "function_call"}
+                else block
+                for block in message.content
+            ]
+        raw = message.additional_kwargs.get("tool_calls")
+        if isinstance(raw, list):
+            updates["additional_kwargs"] = {
+                **message.additional_kwargs,
+                "tool_calls": [
+                    {**item, "function": renamed(item["function"])}
+                    if isinstance(item, dict) and isinstance(item.get("function"), dict)
+                    else item
+                    for item in raw
+                ],
+            }
+        return message.model_copy(update=updates)
 
     def _message_to_wire(self, message: BaseMessage) -> BaseMessage:
         if isinstance(message, AIMessage) and message.tool_calls:
-            tool_calls: list[Any] = [
-                {**tool_call, "name": self.to_wire(tool_call.get("name", ""))}
-                for tool_call in message.tool_calls
-            ]
-            message = message.model_copy(update={"tool_calls": tool_calls})
+            return self._translate_calls(message, self.to_wire)
 
         if isinstance(message, ToolMessage) and message.name:
             wire_name = self.to_wire(message.name)

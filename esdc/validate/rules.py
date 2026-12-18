@@ -10,6 +10,7 @@ import duckdb
 import rich
 
 from esdc.configs import Config
+from esdc.data_cache import bump_data_revision
 from esdc.dbmanager import get_duckdb_connection
 from esdc.selection import Severity
 
@@ -156,8 +157,8 @@ def run_validation(
     results: list[ValidationResult] = []
     conn = get_duckdb_connection(db_path, read_only=not force_fix)
 
+    any_fix_applied = False
     try:
-        any_fix_applied = False
         for rule_cls in rule_classes:
             rule = rule_cls()
             violations = rule.check(conn, year=year)
@@ -196,6 +197,9 @@ def run_validation(
         if any_fix_applied:
             conn.execute("CHECKPOINT")
     finally:
+        # Fixes autocommit, so earlier fixes survive a later rule failure.
+        if any_fix_applied:
+            bump_data_revision(db_path)
         conn.close()
 
     return results

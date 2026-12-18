@@ -269,7 +269,11 @@ async def test_simple_reserves_route_excludes_unrelated_tools():
         context_length=8000,
     )
     await agent.ainvoke(
-        {"messages": [HumanMessage(content="Berapa cadangan minyak Lapangan Duri tahun 2025?")]},
+        {
+            "messages": [
+                HumanMessage(content="Berapa cadangan minyak Lapangan Duri tahun 2025?")
+            ]
+        },
         config={"recursion_limit": 10},
     )
     assert llm.bound_tool_names[-1] == _wire_names("Simple Data Query")
@@ -329,7 +333,8 @@ async def test_multi_turn_routes_replace_stale_strategy_and_bind_current_tools()
         "Document Aggregator",
     )
 
-    await agent.ainvoke(
+    bindings_before = len(llm.bound_tool_names)
+    current = await agent.ainvoke(
         {
             "messages": [
                 HumanMessage(content="berapa cadangan minyak Lapangan Duri tahun 2023?")
@@ -337,10 +342,13 @@ async def test_multi_turn_routes_replace_stale_strategy_and_bind_current_tools()
         },
         config=config,
     )
-    await agent.ainvoke(
+    followup = await agent.ainvoke(
         {"messages": [HumanMessage(content="bagaimana tahun 2024?")]}, config=config
     )
-    assert llm.bound_tool_names[-1] == _wire_names("Simple Data Query")
+    assert (
+        current["allowed_tools"] == followup["allowed_tools"] == ["Simple Data Query"]
+    )
+    assert len(llm.bound_tool_names) == bindings_before
     anaphoric_system = str(llm.seen[-1][0].content)
     assert "field_name: 'duri'" in anaphoric_system
     assert "report_year: '2024'" in anaphoric_system
@@ -490,9 +498,7 @@ async def test_fully_negated_visualization_does_not_bind_rendering_tools(
     result = await agent.ainvoke(
         {
             "messages": [
-                HumanMessage(
-                    content="Jangan buat peta, grafik, atau gambar Rokan"
-                )
+                HumanMessage(content="Jangan buat peta, grafik, atau gambar Rokan")
             ]
         },
         config={"recursion_limit": 10},
@@ -582,9 +588,7 @@ async def test_visualization_tool_call_is_executed_not_blocked(
     )
 
     assert shell.calls == [{"command": "echo hi"}]
-    tool_messages = [
-        m for m in result["messages"] if type(m).__name__ == "ToolMessage"
-    ]
+    tool_messages = [m for m in result["messages"] if type(m).__name__ == "ToolMessage"]
     assert any(
         getattr(message, "name", None) == "Shell Executor"
         and "output" in str(message.content)

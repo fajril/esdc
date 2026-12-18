@@ -8,6 +8,7 @@ import sqlite3
 from pathlib import Path
 
 from esdc.configs import Config
+from esdc.data_cache import bump_data_revision
 from esdc.pod_registry.contract import load_pod_contract
 from esdc.pod_registry.migrations import _validate_existing_v2_registry
 from esdc.pod_registry.ownership import SUPPORT_TABLES
@@ -82,7 +83,11 @@ def publish_pod_registry(
     target = db_path or Config.get_db_file()
 
     report = publish_v2_registry(source_path, target)
-    if report.projection_error is None:
+    if report.projection_error is not None:
+        return report
+    if db_path is not None:
+        bump_data_revision(target)
+    else:
         from esdc.chat.tools import invalidate_tool_cache, reset_sql_cache
 
         reset_sql_cache()

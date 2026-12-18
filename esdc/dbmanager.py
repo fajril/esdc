@@ -1,23 +1,99 @@
 """DuckDB database lifecycle, import, and export management."""
 
+from __future__ import annotations
+
 import contextlib
 import datetime
 import itertools
 import logging
+import sys
+import threading
 import time
 import uuid
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import diskcache
 import duckdb
-import pandas as pd
 
 from esdc.configs import Config
 from esdc.console import console
+from esdc.data_cache import bump_data_revision
 from esdc.db_security import SQLSanitizer, _load_sql_script
-from esdc.fetching import PreparedTimeseriesSlice
+from esdc.metrics import observe
 from esdc.selection import TableName
+from esdc.sql_worker import check_cancelled, track_connection
+
+if TYPE_CHECKING:
+    import pandas as pd
+
+    from esdc.fetching import PreparedTimeseriesSlice
+
+_install_lock = threading.Lock()
+_FileIdentity = tuple[int, int] | None
+_readers: dict[Path, tuple[_FileIdentity, int]] = {}
+_reader_lock = threading.RLock()
+
+
+class _ReaderLease:
+    """Pin an inode, never a connection, from before connect through native close.
+
+    DuckDB reuses an open database by path even after os.replace(). Refuse
+    to serve the old database under the new file's cache revision.
+    """
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.expanduser().resolve()
+        self.identity = self.file_identity()
+        with _reader_lock:
+            identity, count = _readers.get(self.path, (self.identity, 0))
+            self.verify(identity)
+            _readers[self.path] = (identity, count + 1)
+
+    def file_identity(self) -> _FileIdentity:
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
+            return None
+        return stat.st_dev, stat.st_ino
+
+    def verify(self, identity: _FileIdentity) -> None:
+        if identity != self.identity:
+            raise duckdb.IOException(
+                "Database replaced while readers were active; retry after they close"
+            )
+
+    def release(self) -> None:
+        with _reader_lock:
+            identity, count = _readers[self.path]
+            if count == 1:
+                del _readers[self.path]
+            else:
+                _readers[self.path] = (identity, count - 1)
+
+
+def load_duckdb_extension(
+    conn: duckdb.DuckDBPyConnection, name: str, *, allow_install: bool = True
+) -> None:
+    """Load a bundled or provisioned extension, installing only if missing."""
+    if name not in {"vss", "spatial", "fts"}:
+        raise ValueError(f"Unsupported DuckDB extension: {name}")
+    try:
+        conn.execute(f"LOAD {name}")
+    except duckdb.IOException as exc:
+        # Don't retry permission, signature, version or other loader errors.
+        message = str(exc).lower()
+        if (
+            not allow_install
+            or "extension" not in message
+            or ("not found" not in message and "not installed" not in message)
+        ):
+            raise
+        with _install_lock:
+            check_cancelled()
+            conn.execute(f"INSTALL {name}")
+        conn.execute(f"LOAD {name}")
 
 
 def get_duckdb_connection(
@@ -25,8 +101,9 @@ def get_duckdb_connection(
     read_only: bool = True,
     *,
     allow_install: bool = True,
+    isolated: bool = False,
 ) -> duckdb.DuckDBPyConnection:
-    """Open a DuckDB connection with VSS and Spatial extensions loaded.
+    """Load VSS for all connections and Spatial for non-isolated callers.
 
     Read-only by default: DuckDB allows many concurrent read-only
     processes but a read-write connection demands an exclusive lock on
@@ -41,50 +118,98 @@ def get_duckdb_connection(
     Failing to load VSS before checkpointing causes:
     ``Missing Extension Error: Cannot bind index, unknown index type 'HNSW'``.
 
-    INSTALL is best effort for Spatial because offline callers may already have
-    the extension installed locally. LOAD is required: callers that query
-    spatial functions must observe a clear error. Project-resource rows do not
-    expose geometry columns; use Spatial Resolver or catalogued spatial layers.
+    Set ``allow_install=False`` to require locally provisioned extensions.
+
+    Each caller owns its connection and must close it when done. There is
+    no idle reader pool: CLI writers need the file lock between operations.
+    File readers are wrapped to track their lifetime. If a file was replaced
+    while a reader is open, new opens raise duckdb.IOException until it closes.
+
+    For model-generated SQL, ``isolated`` attaches the local file read-only
+    in a private instance. Disabling external access on a shared instance
+    would also disable LOAD for concurrent spatial and search readers.
     """
-    if allow_install:
-        conn = duckdb.connect(str(db_path), read_only=read_only)
-    else:
-        conn = duckdb.connect(
-            str(db_path),
-            read_only=read_only,
-            config={"autoinstall_known_extensions": "false"},
-        )
+    check_cancelled()
+    start = time.monotonic()
     try:
-        if allow_install:
-            with contextlib.suppress(Exception):
-                conn.execute("INSTALL vss")
-        conn.execute("LOAD vss")
-        if allow_install:
-            try:
-                conn.execute("INSTALL spatial")
-            except duckdb.Error as exc:
-                logging.debug("Spatial extension install skipped: %s", exc)
-        conn.execute("LOAD spatial")
-    except BaseException as exc:
-        if isinstance(exc, duckdb.Error):
-            label = "VSS" if "vss" in str(exc).lower() else "Spatial"
-            wrapped = duckdb.Error(f"Unable to load {label} extension: {exc}")
-        else:
-            wrapped = exc
+        path = str(db_path)
+        lease = None
+        if read_only and path and not path.startswith(":") and "://" not in path:
+            lease = _ReaderLease(Path(path))
+            if lease.identity is not None:
+                path = str(lease.path)
         try:
-            conn.close()
-        except BaseException as cleanup:
-            if isinstance(wrapped, (KeyboardInterrupt, SystemExit)):
-                wrapped.args = (
-                    *wrapped.args,
-                    f"closing DuckDB connection also failed: {cleanup}",
+            check_cancelled()
+            config: dict[str, str | bool | int | float | list[str]] = {}
+            if not allow_install:
+                config["autoinstall_known_extensions"] = "false"
+            if isolated:
+                if not read_only or lease is None or lease.identity is None:
+                    raise ValueError("Isolated SQL requires a local read-only database")
+                raw = duckdb.connect(
+                    ":memory:",
+                    config={
+                        **config,
+                        "python_enable_replacements": "false",
+                        "threads": "2",
+                    },
                 )
+            elif config:
+                raw = duckdb.connect(path, read_only=read_only, config=config)
             else:
-                logging.exception("Could not close DuckDB after extension load failure")
-        if wrapped is exc:
+                raw = duckdb.connect(path, read_only=read_only)
+        except BaseException:
+            if lease is not None:
+                lease.release()
             raise
-        raise wrapped from exc
-    return conn
+        conn = track_connection(raw, lease.release if lease is not None else None)
+        try:
+            load_duckdb_extension(conn, "vss", allow_install=allow_install)
+            if isolated:
+                _attach_read_only(conn, path)
+            else:
+                load_duckdb_extension(conn, "spatial", allow_install=allow_install)
+            check_cancelled()
+            if lease is not None:
+                # A replacement can also race the connect or the initial LOAD.
+                lease.verify(lease.file_identity())
+            return conn
+        except BaseException as exc:
+            try:
+                conn.close()
+            except BaseException as cleanup:
+                if isinstance(exc, (KeyboardInterrupt, SystemExit)):
+                    exc.args = (
+                        *exc.args,
+                        f"closing DuckDB connection also failed: {cleanup}",
+                    )
+                else:
+                    logging.exception(
+                        "Could not close DuckDB after extension load failure"
+                    )
+            raise
+    finally:
+        observe("db_connect_ms", (time.monotonic() - start) * 1000)
+
+
+def _attach_read_only(conn: duckdb.DuckDBPyConnection, path: str) -> None:
+    """Finish trusted setup before accepting any SQL from the model."""
+    # Preserve DuckDB's default catalog name for qualified tables and views.
+    # The private instance already owns a catalog named "memory".
+    alias = " AS esdc" if Path(path).name.split(".")[0].lower() == "memory" else ""
+    escaped = path.replace("'", "''")
+    conn.execute(f"ATTACH '{escaped}'{alias} (READ_ONLY, TYPE duckdb)")
+    row = conn.execute(
+        "SELECT database_name FROM duckdb_databases() WHERE path IS NOT NULL"
+    ).fetchone()
+    if not row:
+        raise RuntimeError("Failed to select the read-only database")
+    catalog = row[0].replace('"', '""')
+    conn.execute(f'USE "{catalog}"')
+    conn.execute("SET autoinstall_known_extensions=false")
+    conn.execute("SET autoload_known_extensions=false")
+    conn.execute("SET enable_external_access=false")
+    conn.execute("SET lock_configuration=true")
 
 
 def _is_sqlite_database(db_path: Path) -> bool:
@@ -133,9 +258,7 @@ def _create_fts_indexes(
 
     try:
         if not extensions_loaded:
-            if allow_install:
-                conn.execute("INSTALL fts")
-            conn.execute("LOAD fts")
+            load_duckdb_extension(conn, "fts", allow_install=allow_install)
     except duckdb.Error:
         logging.warning("FTS extension not available, skipping FTS index creation")
         for table in selected_tables:
@@ -306,9 +429,7 @@ def reindex_fts(*, strict: bool = False, allow_install: bool = True) -> None:
     if allow_install:
         _reindex_fts_for_path(Config.get_db_file(), strict=strict)
     else:
-        _reindex_fts_for_path(
-            Config.get_db_file(), strict=strict, allow_install=False
-        )
+        _reindex_fts_for_path(Config.get_db_file(), strict=strict, allow_install=False)
 
 
 def _reindex_fts_for_path(
@@ -338,9 +459,7 @@ def _reindex_fts_for_path(
     if allow_install:
         conn = get_duckdb_connection(db_path, read_only=False)
     else:
-        conn = get_duckdb_connection(
-            db_path, read_only=False, allow_install=False
-        )
+        conn = get_duckdb_connection(db_path, read_only=False, allow_install=False)
     hnsw_dropped = False
     try:
         hnsw_exists = (
@@ -428,6 +547,8 @@ def _reindex_fts_for_path(
                 "to regenerate.[/yellow]"
             )
         conn.close()
+        # DDL here autocommits; even a failed rebuild may have dropped indexes.
+        bump_data_revision(db_path)
 
 
 def get_last_updated(conn: duckdb.DuckDBPyConnection) -> str | None:
@@ -472,7 +593,7 @@ def load_data_to_db(
 
 def _stage_timeseries_slices(
     conn: duckdb.DuckDBPyConnection,
-    slices: Sequence["PreparedTimeseriesSlice"],
+    slices: Sequence[PreparedTimeseriesSlice],
 ) -> str | None:
     """Stage validated timeseries rows in a typed, operation-owned table."""
     if not slices:
@@ -588,7 +709,7 @@ def _timeseries_canonical_types() -> dict[str, str]:
 def _apply_timeseries_stage(
     conn: duckdb.DuckDBPyConnection,
     stage: str,
-    slices: Sequence["PreparedTimeseriesSlice"],
+    slices: Sequence[PreparedTimeseriesSlice],
 ) -> None:
     """Apply staged year replacements inside the caller's transaction."""
     if not slices:
@@ -914,6 +1035,9 @@ def verify_indexes(conn: duckdb.DuckDBPyConnection) -> dict:
         ("project_resources", "duri"),
         ("project_timeseries", "duri"),
     ]
+    if fts_schemas:
+        with contextlib.suppress(duckdb.Error):
+            load_duckdb_extension(conn, "fts")
     for table, test_query in fts_tests:
         fts_schema = f"fts_main_{table}"
         if table not in existing_tables or fts_schema not in fts_schemas:
@@ -921,12 +1045,6 @@ def verify_indexes(conn: duckdb.DuckDBPyConnection) -> dict:
                 {"table": table, "functional": False, "result_count": 0}
             )
             continue
-
-        try:
-            conn.execute("INSTALL fts")
-            conn.execute("LOAD fts")
-        except duckdb.Error:
-            pass
 
         try:
             count = (
@@ -1006,24 +1124,27 @@ def verify_indexes(conn: duckdb.DuckDBPyConnection) -> dict:
     return result
 
 
-def invalidate_sql_cache() -> None:
-    """Clear SQL results in place so independent handles observe invalidation."""
-    from esdc.chat.tools import reset_sql_cache
-
+def invalidate_sql_cache(db_path: str | Path | None = None) -> bool:
+    """Publish a new revision and report whether disk cleanup succeeded."""
     failures: list[BaseException] = []
-    try:
-        reset_sql_cache()
-    except BaseException as exc:
-        failures.append(exc)
+    # CLI writers need not import the chat stack to clear an unopened cache.
+    tools = sys.modules.get("esdc.chat.tools")
+    if db_path is None and tools is not None:
+        try:
+            # This also publishes the revision and clears independent handles.
+            return tools.reset_sql_cache()
+        except BaseException as exc:
+            failures.append(exc)
+    bump_data_revision(db_path)
     cache_dir = Config.get_cache_dir() / "sql_results"
     try:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        with diskcache.Cache(str(cache_dir)) as cache:
-            cache.clear()
-        logging.info("SQL cache invalidated: %s", cache_dir)
-        _record_cache_invalidation(cache_dir)
+        if failures:
+            # Attempt independent cleanup even if resetting the live handle failed.
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        cleared = _clear_disk_cache(cache_dir)
     except BaseException as exc:
         failures.append(exc)
+        cleared = False
     if failures:
         interruption = next(
             (
@@ -1046,19 +1167,38 @@ def invalidate_sql_cache() -> None:
             "SQL cache invalidation failed: "
             + "; ".join(str(error) for error in failures)
         ) from failures[0]
+    return cleared
+
+
+def _clear_disk_cache(cache_dir: Path, live: diskcache.Cache | None = None) -> bool:
+    """Report cleanup failures so analytical publication can mark a stale mirror."""
+    import sqlite3
+
+    try:
+        if live is not None and live.directory == str(cache_dir):
+            live.clear()
+        elif cache_dir.is_dir():
+            with diskcache.Cache(str(cache_dir)) as cache:
+                cache.clear()
+    except (OSError, sqlite3.Error, diskcache.Timeout) as exc:
+        # Ordinary writers can rely on revisioned reads after committing.
+        logging.warning("Could not clear cache %s: %s", cache_dir, exc)
+        return False
+    finally:
+        _record_cache_invalidation(cache_dir)
+    return True
 
 
 def _record_cache_invalidation(cache_dir: Path) -> None:
     """Record the timestamp of cache invalidation.
 
-    Stores timestamp in a sibling file so it survives cache directory deletion.
+    Stores the timestamp in a sibling file for cache diagnostics.
     """
-    from esdc.configs import Config
-
-    cache_root = Config.get_cache_dir()
+    cache_root = cache_dir.parent
     timestamp_file = cache_root / ".last_invalidated"
     now = datetime.datetime.now().isoformat()
     try:
+        cache_root.mkdir(parents=True, exist_ok=True)
         timestamp_file.write_text(now)
     except OSError as e:
         logging.warning("Could not record cache invalidation timestamp: %s", e)
@@ -1070,8 +1210,6 @@ def get_last_cache_invalidation() -> str | None:
     Returns:
         ISO timestamp string or None if never invalidated.
     """
-    from esdc.configs import Config
-
     cache_root = Config.get_cache_dir()
     timestamp_file = cache_root / ".last_invalidated"
     if timestamp_file.exists():

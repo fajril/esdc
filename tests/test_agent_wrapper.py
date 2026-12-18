@@ -133,21 +133,21 @@ class TestCreateOpenAIChunk:
         assert isinstance(chunk["created"], int)
 
 
+@pytest.fixture
+def fake_provider(monkeypatch):
+    monkeypatch.setattr("esdc.server.execution._chat_config", lambda: {"model": "fake"})
+    monkeypatch.setattr("esdc.server.agent_wrapper.create_llm_from_config", MagicMock())
+
+
 class TestAgentWrapperIntegration:
     """Integration tests for agent wrapper."""
 
     @pytest.mark.asyncio
-    async def test_generate_response_mock(self):
+    async def test_generate_response_mock(self, fake_provider):
         """Test generate_response with mocked astream_agent_events."""
         from esdc.server.agent_wrapper import generate_response
 
-        with (
-            patch(
-                "esdc.server.agent_wrapper._create_chat_llm",
-                return_value=(MagicMock(), None),
-            ),
-            patch("esdc.server.agent_wrapper.create_agent") as mock_agent,
-        ):
+        with patch("esdc.server.agent_wrapper.create_agent") as mock_agent:
             mock_agent.return_value = MagicMock()
 
             async def _astream_events(*args, **kwargs):
@@ -165,18 +165,13 @@ class TestAgentWrapperIntegration:
                 assert isinstance(result, dict)
                 assert "choices" in result
                 assert result["choices"][0]["message"]["role"] == "assistant"
+                assert result["choices"][0]["message"]["content"] == "Test response"
                 assert result["choices"][0]["finish_reason"] == "stop"
 
     @pytest.mark.asyncio
-    async def test_generate_streaming_response_mock(self):
+    async def test_generate_streaming_response_mock(self, fake_provider):
         """Test generate_streaming_response with mocked astream_agent_events."""
-        with (
-            patch(
-                "esdc.server.agent_wrapper._create_chat_llm",
-                return_value=(MagicMock(), None),
-            ),
-            patch("esdc.server.agent_wrapper.create_agent") as mock_agent,
-        ):
+        with patch("esdc.server.agent_wrapper.create_agent") as mock_agent:
             mock_agent.return_value = MagicMock()
 
             async def _astream_events(*args, **kwargs):
@@ -195,6 +190,7 @@ class TestAgentWrapperIntegration:
 
                 assert len(chunks) > 0
                 assert all("choices" in c for c in chunks)
+                assert chunks[0]["choices"][0]["delta"]["content"] == "Test"
 
     @pytest.mark.asyncio
     async def test_generate_response_no_provider(self):
@@ -225,7 +221,7 @@ class TestAgentWrapperIntegration:
 
 
 @pytest.mark.asyncio
-async def test_generate_streaming_response_real_token_streaming():
+async def test_generate_streaming_response_real_token_streaming(fake_provider):
     """Test that content is streamed token-by-token, not in a burst."""
     from esdc.server.models import Message
 
@@ -238,10 +234,6 @@ async def test_generate_streaming_response_real_token_streaming():
         yield {"type": "token", "content": "!"}
 
     with (
-        patch(
-            "esdc.server.agent_wrapper._create_chat_llm",
-            return_value=(MagicMock(), None),
-        ),
         patch("esdc.server.agent_wrapper.create_agent", return_value=MagicMock()),
         patch(
             "esdc.server.agent_wrapper.astream_agent_events",
@@ -260,7 +252,7 @@ async def test_generate_streaming_response_real_token_streaming():
 
 
 @pytest.mark.asyncio
-async def test_generate_streaming_response_recursion_error():
+async def test_generate_streaming_response_recursion_error(fake_provider):
     """Test that recursion_error event produces user-friendly error."""
     from esdc.server.models import Message
 
@@ -272,10 +264,6 @@ async def test_generate_streaming_response_recursion_error():
         yield {"type": "recursion_error", "message": "Too many steps"}
 
     with (
-        patch(
-            "esdc.server.agent_wrapper._create_chat_llm",
-            return_value=(MagicMock(), None),
-        ),
         patch("esdc.server.agent_wrapper.create_agent", return_value=MagicMock()),
         patch(
             "esdc.server.agent_wrapper.astream_agent_events",

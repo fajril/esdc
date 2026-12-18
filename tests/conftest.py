@@ -164,8 +164,8 @@ def reset_semantic_resolver_cache():
 def _mock_provider_config(request):
     """Prevent accidental real LLM calls in agent wrapper tests.
 
-    Patches the agent wrapper's Chat LLM factory, not ``Config`` itself, so
-    config/runtime tests still resolve canonical settings normally.
+    Patch the shared HTTP execution boundary so tests of ``Config`` still
+    resolve the canonical model settings.
 
     Skip this fixture with @pytest.mark.allow_provider_config marker.
     """
@@ -176,13 +176,7 @@ def _mock_provider_config(request):
         yield
         return
 
-    with patch(
-        "esdc.server.agent_wrapper._create_chat_llm",
-        return_value=(
-            None,
-            "No provider configured. Run 'esdc configs' first.",
-        ),
-    ):
+    with patch("esdc.server.execution._chat_config", return_value=None):
         yield
 
 

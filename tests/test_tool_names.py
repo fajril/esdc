@@ -36,6 +36,22 @@ class TestSanitizeToolName:
 
 
 class TestToolNameMap:
+    def test_provider_blocks_and_raw_calls_are_translated_without_mutation(self):
+        names = ToolNameMap(["My Client"])
+        original = AIMessage(
+            content=[{"type": "tool_use", "name": "my_client", "id": "c1"}],
+            tool_calls=[{"name": "my_client", "args": {}, "id": "c1"}],
+            additional_kwargs={"tool_calls": [{"function": {"name": "my_client"}}]},
+        )
+        display = names.message_from_wire(original)
+        assert display.content == [{"type": "tool_use", "name": "My Client", "id": "c1"}]
+        assert (
+            display.additional_kwargs["tool_calls"][0]["function"]["name"]
+            == "My Client"
+        )
+        assert names.messages_to_wire([display]) == [original]
+        assert original.content == [{"type": "tool_use", "name": "my_client", "id": "c1"}]
+
     def test_round_trip(self):
         names = ToolNameMap(["SQL Executor"])
         assert names.to_wire("SQL Executor") == "sql_executor"
@@ -80,9 +96,7 @@ class TestToolNameMap:
                 {"name": "SQL Executor", "args": {"query": "SELECT 1"}, "id": "c1"}
             ],
         )
-        tool_message = ToolMessage(
-            content="1", tool_call_id="c1", name="SQL Executor"
-        )
+        tool_message = ToolMessage(content="1", tool_call_id="c1", name="SQL Executor")
 
         wire_ai, wire_tool = names.messages_to_wire([ai, tool_message])
 
@@ -156,11 +170,46 @@ async def test_agent_binds_wire_names_and_restores_display_names():
 
     # Internal state and client-facing output use the proper display name.
     state_ai = [
-        m
-        for m in final_state["messages"]
-        if isinstance(m, AIMessage) and m.tool_calls
+        m for m in final_state["messages"] if isinstance(m, AIMessage) and m.tool_calls
     ]
     assert state_ai[0].tool_calls[0]["name"] == "SQL Executor"
     state_tool = [m for m in final_state["messages"] if isinstance(m, ToolMessage)]
     assert state_tool[0].name == "SQL Executor"
     assert str(state_tool[0].content) == "ran:SELECT 1"
+
+
+@pytest.mark.asyncio
+async def test_client_wire_name_round_trips_through_handoff_and_history():
+    @tool("My Client!")
+    async def client(query: str) -> str:
+        """Resolve on the client."""
+        pytest.fail("External tools must not run locally")
+
+    class ClientModel(RecordingLLM):
+        async def ainvoke(self, messages, **kwargs):
+            self.seen_messages.append(list(messages))
+            if len(self.seen_messages) == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {"id": "c1", "name": "my_client", "args": {"query": "hello"}}
+                    ],
+                )
+            return AIMessage(content="done")
+
+    llm = ClientModel()
+    agent = create_agent(
+        cast(BaseChatModel, llm), tools=[], external_tools=[client], context_length=8000
+    )
+    state = await agent.ainvoke({"messages": [HumanMessage(content="hello")]})
+    assert [tool.name for tool in llm.bound_tools] == ["my_client"]
+    assert state["external_handoff"]
+    assert state["messages"][-1].tool_calls[0]["name"] == client.name == "My Client!"
+    result = ToolMessage(content="answer", tool_call_id="c1", name=client.name)
+    await agent.ainvoke({"messages": [*state["messages"], result]})
+    history = llm.seen_messages[-1]
+    assert (
+        next(m for m in history if isinstance(m, AIMessage)).tool_calls[0]["name"]
+        == "my_client"
+    )
+    assert next(m for m in history if isinstance(m, ToolMessage)).name == "my_client"

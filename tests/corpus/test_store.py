@@ -1,13 +1,16 @@
 """Tests for the corpus store."""
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 from typing import cast
+from unittest.mock import MagicMock
 
 import duckdb
 import pytest
 
+from esdc import data_cache
 from esdc.corpus.chunker import Chunk, chunk_markdown
 from esdc.corpus.store import CorpusNotReadyError, CorpusStore
 from esdc.embedders import MODEL_ID, EmbeddingError
@@ -148,6 +151,166 @@ def test_get_document(store):
     doc = store.get_document("abc123")
     assert doc["markdown"] == "# Surat\nisi"
     assert store.get_document("nope") is None
+
+
+def test_get_document_pages_markdown_in_duckdb(store):
+    markdown = "Teks\n💧é水e\u0301" + "isi" * 20000
+    store.insert_document({**DOC, "markdown": markdown}, [])
+    store.refresh_mirror()
+    full = store.get_document(DOC["doc_id"])
+    assert "total_chars" not in full
+    assert full["markdown"] == markdown
+    spy = MagicMock(wraps=store._get_connection())
+    store._conn = spy
+    for offset, size in [(0, 0), (5, 4), (9, 5), (len(markdown) - 2, 10), (100000, 5)]:
+        page = store.get_document(DOC["doc_id"], offset=offset, max_chars=size)
+        assert page == {
+            **full,
+            "markdown": markdown[offset : offset + size],
+            "total_chars": len(markdown),
+        }
+        sql, params = spy.execute.call_args.args
+        assert "substr(markdown, ?, ?)" in sql
+        assert params == [offset + 1, size, DOC["doc_id"]]
+    tail = store.get_document(DOC["doc_id"], offset=5)
+    assert tail == {**full, "markdown": markdown[5:]}
+    assert store.get_document("nope", max_chars=2) is None
+    with pytest.raises(ValueError):
+        store.get_document(DOC["doc_id"], offset=-1)
+    with pytest.raises(ValueError):
+        store.get_document(DOC["doc_id"], max_chars=-1)
+
+
+def test_search_one_catalog_scan_no_sql_health_checks(store):
+    store.insert_document(DOC, [Chunk(0, None, "produksi")])
+    store.refresh_mirror()
+    store.rebuild_indexes()
+    spy = MagicMock(wraps=store._get_connection())
+    store._conn = spy
+    store.validate_readiness("search")
+    assert store.search("produksi")["status"] == "success"
+    queries = [" ".join(call.args[0].split()) for call in spy.execute.call_args_list]
+    assert sum("information_schema.columns" in query for query in queries) == 1
+    # Readiness checks the dimension. Search independently checks the current
+    # probe pin, even if a prior call already validated the schema.
+    assert queries.count("SELECT dim FROM corpus_meta LIMIT 1") == 1
+    assert sum("probe_vec FROM corpus_meta" in query for query in queries) == 1
+    assert queries.count("SELECT 1 FROM document_chunks LIMIT 1") == 1
+    assert "SELECT 1" not in queries
+
+
+def test_read_and_exact_counts_work_without_fts_extension(store, monkeypatch):
+    store.insert_document(DOC, [Chunk(0, None, "DuriUtara")])
+    store.refresh_mirror()
+    store.close()
+    load = MagicMock(side_effect=duckdb.IOException("unavailable"))
+    monkeypatch.setattr("esdc.corpus.store.load_duckdb_extension", load)
+    reader = CorpusStore(
+        db_path=store._db_path, embedder=FakeEmbedder(), read_only=True
+    )
+    try:
+        reader.validate_readiness("document")
+        assert reader.get_document(DOC["doc_id"]) is not None
+        assert reader.aggregate(None)["count"] == 1
+        assert reader.aggregate("duri", match="keyword")["count"] == 1
+        load.assert_not_called()
+        assert reader.search("duri")["count"] == 1
+        load.assert_called_once_with(reader._get_connection(), "fts")
+    finally:
+        reader.close()
+
+
+def test_corpus_vector_plans_keep_unfiltered_hnsw_and_filtered_join(store):
+    store.insert_document(DOC, [Chunk(0, None, "produksi")])
+    store.refresh_mirror()
+    store.rebuild_indexes()
+    conn = store._get_connection()
+    spy = MagicMock(wraps=conn)
+    store._conn = spy
+    for filters in (None, {"doc_type": "surat"}):
+        results = store._vector_search(_fake_vector("produksi"), 1, filters)
+        assert results[0]["doc_id"] == DOC["doc_id"]
+        sql, params = spy.execute.call_args.args
+        plan = conn.execute("EXPLAIN " + sql, params).fetchone()[1]
+        assert ("HNSW_INDEX_SCAN" in plan) is (filters is None)
+
+
+def test_writer_revisions_follow_each_committed_store(store, monkeypatch):
+    bumped = []
+    monkeypatch.setattr(data_cache, "bump_data_revision", bumped.append)
+    db = store._db_path
+    truth = store._resolved_sqlite_path()
+    chunks = [Chunk(0, None, "isi")]
+    store.ensure_tables(validate_model=True)
+    assert bumped == [db]
+    bumped.clear()
+    store.insert_document(DOC, chunks)
+    assert bumped == [db, truth]
+    bumped.clear()
+    assert store.fill_blank_entities(DOC["doc_id"], {"project_name": ["Duri"]})
+    assert bumped == [truth]
+    bumped.clear()
+    store.refresh_mirror()
+    assert bumped == [db]
+    bumped.clear()
+    store.replace_chunks(DOC, chunks)
+    assert bumped == [db, truth]
+    bumped.clear()
+    store.set_meta(FakeEmbedder.model, 3)
+    store.rebuild_indexes()
+    assert bumped == [db, db]
+    bumped.clear()
+    store.validate_readiness()
+    store.get_document(DOC["doc_id"])
+    store.search("isi")
+    assert bumped == []
+    store.delete_document(DOC["doc_id"])
+    assert bumped == [db, truth]
+    bumped.clear()
+    store.clear()
+    assert bumped == [truth, db]
+
+
+def test_staged_reembed_publishes_revisions_and_labels_together(store, monkeypatch):
+    store.insert_document(DOC, [Chunk(0, None, "original")])
+    store.refresh_mirror()
+    store.create_staging_chunks(3)
+    store._embedder = FakeEmbedder2()
+    store.replace_chunks(
+        DOC,
+        [Chunk(0, None, "replacement")],
+        table=store.STAGING_TABLE,
+        validate_probe=False,
+        update_labels=False,
+    )
+    conn = store._get_connection()
+    assert conn.execute("SELECT chunk_text FROM document_chunks").fetchone() == (
+        "original",
+    )
+    assert store.get_document_by_id(DOC["doc_id"])["embedding_model"] == FakeEmbedder.model
+    bumped = []
+    monkeypatch.setattr(data_cache, "bump_data_revision", bumped.append)
+    store.publish_staged_chunks(FakeEmbedder2.model, 3)
+    assert bumped == [store._db_path, store._resolved_sqlite_path()]
+    assert conn.execute("SELECT chunk_text FROM document_chunks").fetchone() == (
+        "replacement",
+    )
+    assert store.get_document_by_id(DOC["doc_id"])["embedding_model"] == FakeEmbedder2.model
+
+
+def test_partial_mirror_refresh_invalidates_committed_tables(store, monkeypatch):
+    from esdc.corpus import mirror
+
+    def fail_after_replacement(conn, sqlite_path):
+        conn.execute("CREATE OR REPLACE TABLE documents AS SELECT 'new' AS doc_id")
+        raise RuntimeError("registry failed")
+
+    monkeypatch.setattr(mirror, "refresh_all", fail_after_replacement)
+    bump = MagicMock()
+    monkeypatch.setattr(data_cache, "bump_data_revision", bump)
+    with pytest.raises(RuntimeError, match="registry failed"):
+        store.refresh_mirror()
+    bump.assert_called_once_with(store._db_path)
 
 
 def test_list_documents(store):
@@ -624,13 +787,18 @@ class _RaisingConn:
         return getattr(self._real, name)
 
 
-def test_delete_raises_and_keeps_sqlite_truth_when_mirror_delete_fails(store, tmp_path):
+def test_delete_raises_and_keeps_sqlite_truth_when_mirror_delete_fails(
+    store, tmp_path, monkeypatch
+):
     store.insert_document(DOC, [Chunk(0, None, "isi")])
     store._conn = _RaisingConn(store._get_connection(), store.CHUNK_TABLE)
+    bump = MagicMock()
+    monkeypatch.setattr(data_cache, "bump_data_revision", bump)
 
     with pytest.raises(duckdb.Error):
         store.delete_document(DOC["doc_id"])
 
+    bump.assert_not_called()
     # Mirror delete failed first, before the SQLite truth row was touched:
     # the doc is still fully visible, and a retry is possible.
     assert store.document_exists(DOC["file_hash"])
@@ -1706,8 +1874,7 @@ class _RaisingSqliteConn:
     """Proxy around a real sqlite3 connection that fails INSERTs into one table.
 
     Mirrors ``_RaisingConn`` above but for the SQLite side: only the
-    truth-row INSERT fails, so the health-check ``SELECT 1`` that
-    ``_get_sqlite()`` runs on an already-open connection still succeeds.
+    truth-row INSERT fails; the connection itself is still usable.
     """
 
     def __init__(self, real, table_to_fail: str):
@@ -1971,6 +2138,19 @@ def test_aggregate_keyword_is_conjunctive(agg_store):
     # no single chunk contains both terms
     assert result["count"] == 0
     assert result["status"] == "no_results"
+
+
+def test_exact_keyword_count_includes_substrings_and_obeys_filter(agg_store):
+    for match in ("keyword", "hybrid"):
+        result = agg_store.aggregate(
+            "ParAt", mode="list", match=match, filters={"doc_type": "surat"}
+        )
+        assert result["count"] == 1
+        assert result["documents"][0]["doc_id"] == "body1"
+        assert "separator" in result["documents"][0]["matched_snippet"]
+    for literal in ("%", "_", "  "):
+        result = agg_store.aggregate(literal, mode="count", match="keyword")
+        assert result["status"] == "no_results"
 
 
 def test_aggregate_keyword_conjunction_is_within_one_chunk(agg_store):
@@ -2446,6 +2626,50 @@ def test_validate_readiness_missing_file_raises_and_creates_nothing(tmp_path):
     assert not db.exists()
     assert not (tmp_path / "sub").exists()
     reader.close()
+
+
+def test_readiness_memo_scopes_success_to_operation_and_revision(tmp_path):
+    db, sqlite = _seed_corpus(tmp_path)
+    first = _reader(db, sqlite)
+    first.validate_readiness("search")
+    first.close()
+
+    second = _reader(db, sqlite)
+    spy = MagicMock(wraps=second._get_connection())
+    second._conn = spy
+    second.validate_readiness("search")
+    spy.execute.assert_not_called()
+    second.validate_readiness("document")
+    assert spy.execute.call_count == 1
+    data_cache.bump_data_revision(db)
+    second.validate_readiness("search")
+    assert spy.execute.call_count == 3
+    second.close()
+
+    _exec_sql(db, ["ALTER TABLE document_chunks DROP COLUMN embed_text"])
+    third = _reader(db, sqlite)
+    with pytest.raises(CorpusNotReadyError, match="embed_text"):
+        third.validate_readiness("search")
+    third.close()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows locks open database files")
+def test_readiness_on_old_handle_cannot_certify_replacement(tmp_path):
+    db, sqlite = _seed_corpus(tmp_path)
+    replacement = tmp_path / "replacement.duckdb"
+    _exec_sql(replacement, [_DOCS_FILTER_DDL])
+    reader = _reader(db, sqlite)
+    try:
+        reader._get_connection()
+        replacement.replace(db)
+        reader.validate_readiness("search")
+    finally:
+        reader.close()
+    try:
+        with pytest.raises(CorpusNotReadyError, match="document_chunks"):
+            reader.validate_readiness("search")
+    finally:
+        reader.close()
 
 
 def test_validate_readiness_missing_table_raises(tmp_path):

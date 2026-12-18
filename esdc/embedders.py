@@ -23,10 +23,15 @@ import json
 import logging
 import math
 import threading
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NoReturn, Protocol
 
 import requests
+
+from esdc import metrics
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +46,7 @@ MODEL_ID = "qwen3-embedding-0.6b-q8_0"
 # that hangs would hold one chat turn for the whole batch timeout.
 QUERY_TIMEOUT_SECONDS = 20.0
 BATCH_TIMEOUT_SECONDS = 120.0
+_embedding_slots = threading.BoundedSemaphore(8)
 
 
 class EmbeddingConfigError(ValueError):
@@ -53,6 +59,32 @@ class EmbeddingConfigError(ValueError):
 
 class EmbeddingError(RuntimeError):
     """A failure this module has already worded, so its message is body-free."""
+
+
+class EmbeddingBusyError(EmbeddingError):
+    """All process-wide embedding request slots are in use."""
+
+
+@contextmanager
+def _inference() -> Iterator[None]:
+    """Allow concurrent HTTP requests, retaining admission until each returns."""
+    from esdc.sql_worker import check_cancelled
+
+    check_cancelled()
+    start = time.monotonic()
+    if not _embedding_slots.acquire(blocking=False):
+        raise EmbeddingBusyError("[Embedding] request limit reached; retry later.")
+    try:
+        metrics.observe("embed_queue_ms", (time.monotonic() - start) * 1000)
+        check_cancelled()
+        yield
+    finally:
+        _embedding_slots.release()
+
+
+def warmup_embeddings() -> None:
+    """Exercise the configured embedding service on explicit server warmup."""
+    get_embedder().generate_embedding(PROBE_TEXT)
 
 
 class EmbeddingResponseError(EmbeddingError):
@@ -290,10 +322,11 @@ class OllamaEmbedder:
 
     def generate_embedding(self, text: str) -> list[float]:
         """Generate an embedding for a single text."""
-        try:
-            raw = self._query_mgr.generate_embedding(text)
-        except Exception as e:
-            _raise_service_error("ollama", self.host, e)
+        with _inference():
+            try:
+                raw = self._query_mgr.generate_embedding(text)
+            except Exception as e:
+                _raise_service_error("ollama", self.host, e)
         # The response is validated as it arrived, so a bad value is reported
         # as a bad response rather than as a connection failure.
         return _validate_vectors([raw], 1, self.host)[0]
@@ -305,10 +338,11 @@ class OllamaEmbedder:
         """
         if not texts:
             return []
-        try:
-            raw = self._batch_mgr.generate_embeddings_batch(texts)
-        except Exception as e:
-            _raise_service_error("ollama", self.host, e)
+        with _inference():
+            try:
+                raw = self._batch_mgr.generate_embeddings_batch(texts)
+            except Exception as e:
+                _raise_service_error("ollama", self.host, e)
         return _validate_vectors(raw, len(texts), self.host)
 
     def check_available(self) -> str | None:
@@ -320,8 +354,7 @@ class OllamaEmbedder:
         through the same classifier as the request paths.
         """
         try:
-            raw = self._query_mgr.generate_embedding("availability check")
-            _validate_vectors([raw], 1, self.host)
+            self.generate_embedding("availability check")
         except Exception as e:
             return _failure_message("ollama", self.host, e)
         return None
@@ -388,15 +421,16 @@ class OpenAIEmbedder:
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
-        try:
-            resp = requests.post(
-                self.url,
-                json={"model": self.wire_model, "input": batch},
-                headers=headers,
-                timeout=timeout,
-            )
-        except Exception as e:
-            _raise_service_error("openai", self.url, e)
+        with _inference():
+            try:
+                resp = requests.post(
+                    self.url,
+                    json={"model": self.wire_model, "input": batch},
+                    headers=headers,
+                    timeout=timeout,
+                )
+            except Exception as e:
+                _raise_service_error("openai", self.url, e)
 
         if resp.status_code >= 300:
             raise EmbeddingError(_status_message("openai", self.url, resp.status_code))

@@ -1,12 +1,17 @@
 """Base provider interface and shared configuration types."""
 
+from __future__ import annotations
+
 # Standard library
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from inspect import getattr_static
+from typing import TYPE_CHECKING, Any, Literal
 
-# Third-party
-from langchain_core.language_models import BaseChatModel
+from esdc.providers.metadata import active_build
+
+if TYPE_CHECKING:
+    from langchain_core.language_models import BaseChatModel
 
 ProviderType = Literal[
     "ollama",
@@ -150,8 +155,21 @@ class Provider(ABC):
         Returns:
             Context length in tokens (always > 0)
         """
-        ctx = cls.get_context_length_from_api(model, api_key, base_url)
-        if ctx > 0:
+        build = active_build.get()
+        lookup = cls.get_context_length_from_api
+        if build is None:
+            ctx = lookup(model, api_key, base_url)
+        elif getattr_static(cls, "get_context_length_from_api") is getattr_static(
+            Provider, "get_context_length_from_api"
+        ):
+            # Providers with only a static map need no discovery work or TTL.
+            return cls.get_context_length(model)
+        else:
+            ctx = build.discover(
+                (cls.__name__, model, api_key, base_url),
+                lambda: lookup(model, api_key, base_url),
+            )
+        if isinstance(ctx, int) and ctx > 0:
             return ctx
         return cls.get_context_length(model)
 

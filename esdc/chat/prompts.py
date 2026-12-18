@@ -38,7 +38,9 @@ GROOVY; use FTS/semantic/SQL for project records and evidence.
   to it and disclose the fallback.
 - Every volume or uncertainty-sensitive metric must filter one uncertainty
   level. If unspecified, use the middle estimate (2P/2C/2U/P50) and say so.
-  Never sum low, middle, and high estimates.
+  Filter `uncert_level = '2. Middle Value'` by default. Never sum uncertainty
+  levels. Preserve `project_class` and `project_stage`. For oil in MSTB and
+  gas in BSCF, convert gas to MMBOE by dividing BSCF by 5.615.
 - Preserve table grain, entity scope, units, and null semantics. Do not add
   P90/P50/P10 columns or silently substitute another resource table.
 - If a query fails because a column or table is uncertain, inspect schema or
@@ -59,6 +61,9 @@ with semantic/FTS retrieval, then verify claims with SQL. For exact counts or
 lists of documents, use document aggregation rather than top-ranked passages.
 For spatial questions, preserve working-area scope, radius, units, and the
 returned geometry limits.
+Use Document Aggregator for exhaustive lists and cite documents by [doc_id].
+Use Semantic Search, Spatial Resolver, Knowledge Traversal or Entity Knowledge Explorer
+only when bound and relevant.
 
 ## Response contract
 
@@ -73,7 +78,7 @@ with plausible values.
 When visualization tools are available, query the read-only DuckDB mirror in
 the code interpreter, aggregate data before plotting, preserve report-year and
 uncertainty filters, and save the result to the provided output image path.
-Do not call execute_sql first for a visualization-only request. Include the
+Do not call sql_executor first for a visualization-only request. Include the
 generated image in the response and briefly describe its filters and limits.
 
 ## Context management
@@ -85,11 +90,16 @@ state the ambiguity and ask one focused question.
 """
 
 
-def get_system_prompt() -> str:
+def get_system_prompt(*, simple: bool = False) -> str:
     """Return the compact core prompt, omitting visualization when unavailable."""
     from esdc.configs import Config
 
     prompt = SYSTEM_PROMPT
+    if simple:
+        prompt = (
+            prompt[: prompt.index("## Identity")]
+            + prompt[prompt.index("## Authoritative") :]
+        )
     if Config.get_openterminal_config():
         return prompt
 

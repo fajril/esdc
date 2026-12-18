@@ -170,26 +170,18 @@ class TestHybridSearchToolIntegration:
                 assert result_dict["remarks"]["status"] == "success"
                 mock_instance.hybrid_search.assert_called_once()
 
-    def test_hybrid_search_returns_success_status(self):
-        """Hybrid search should return success status with results."""
+    def test_unavailable_hybrid_search_skips_embedding(self):
+        """An empty embeddings table short-circuits before pin or query inference."""
         from esdc.search.semantic_resolver import SemanticResolver
 
-        # This is a minimal test - actual hybrid search requires DB
-        resolver = SemanticResolver.__new__(SemanticResolver)
-
-        # Mock the embedder
-        resolver._embedder = MagicMock()
-        resolver._embedder.generate_embedding.return_value = [0.1] * 384
-
-        # Mock search_by_embedding to return not_available (no embeddings)
-        with (
-            patch.object(resolver, "_ensure_semantic_meta", return_value=None),
-            patch.object(resolver, "search_by_embedding") as mock_search,
+        emb = MagicMock()
+        resolver = SemanticResolver(embedder=emb)
+        with patch.object(
+            resolver, "_embeddings_available", return_value={"status": "not_available"}
         ):
-            mock_search.return_value = {"status": "not_available"}
-
             result = resolver.hybrid_search("test query")
             assert result["status"] == "not_available"
+        emb.generate_embedding.assert_not_called()
 
 
 class TestKeywordSearch:

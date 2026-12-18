@@ -3,10 +3,11 @@
 from types import SimpleNamespace
 from typing import get_args
 
-import pytest
 import tiktoken
+import tiktoken.registry
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
+from esdc.chat import token_counter
 from esdc.chat.token_counter import (
     TokenCountSource,
     TokenUsage,
@@ -15,54 +16,79 @@ from esdc.chat.token_counter import (
     extract_usage_from_message,
 )
 
-pytestmark = pytest.mark.usefixtures("offline_tiktoken")
 
-
-def test_openai_text_uses_tiktoken_when_available(offline_tiktoken):
-    encoding, model_lookups, base_lookups = offline_tiktoken
+def test_openai_text_uses_tiktoken_when_available(monkeypatch):
+    # A real byte-level tokenizer, also available on offline CI workers.
+    encoding = tiktoken.Encoding(
+        "fixture",
+        pat_str=r".+",
+        mergeable_ranks={bytes([i]): i for i in range(256)},
+        special_tokens={},
+    )
+    monkeypatch.setitem(tiktoken.registry.ENCODINGS, "o200k_base", encoding)
+    token_counter._get_tiktoken_encoding.cache_clear()
     text = "2 + 2 = 4. " * 50
 
-    count = estimate_text_tokens(text, provider_type="openai", model="gpt-4o")
+    try:
+        count = estimate_text_tokens(text, provider_type="openai", model="gpt-4o")
+    finally:
+        token_counter._get_tiktoken_encoding.cache_clear()
 
+    assert count == len(encoding.encode_ordinary(text))
     assert count > len(text) // 4
-    assert count == len(encoding.encode(text))
-    assert model_lookups == ["gpt-4o"]
-    assert base_lookups == []
 
 
-def test_openai_unknown_model_falls_back_to_base_encoding(offline_tiktoken):
-    _, model_lookups, base_lookups = offline_tiktoken
-    text = "hello world"
-
-    count = estimate_text_tokens(text, provider_type="openai", model="future-gpt-model")
-
-    assert count > 0
-    assert model_lookups == ["future-gpt-model"]
-    assert base_lookups[0] == "o200k_base"
-
-
-def test_openai_unknown_model_uses_cl100k_after_o200k_failure(
-    offline_tiktoken, monkeypatch
+def test_preflight_never_downloads_missing_or_corrupt_vocabularies(
+    tmp_path, monkeypatch
 ):
-    encoding, _, base_lookups = offline_tiktoken
-    text = "fallback remains an actual encoded count"
+    import hashlib
 
-    def get_encoding(name):
-        base_lookups.append(name)
+    def unexpected_download(*args, **kwargs):
+        raise AssertionError("preflight must work offline")
+
+    monkeypatch.setenv("TIKTOKEN_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(tiktoken.registry, "ENCODINGS", {})
+    monkeypatch.setattr("requests.get", unexpected_download)
+    url = "https://openaipublic.blob.core.windows.net/encodings/o200k_base.tiktoken"
+    path = tmp_path / hashlib.sha1(url.encode(), usedforsecurity=False).hexdigest()
+    path.write_bytes(b"corrupt")
+    token_counter._get_tiktoken_encoding.cache_clear()
+    try:
+        for model in ("gpt-4o", "gpt-4", "future-gpt-model"):
+            assert estimate_text_tokens("x" * 80, "openai", model) == 20
+        assert path.read_bytes() == b"corrupt"
+    finally:
+        token_counter._get_tiktoken_encoding.cache_clear()
+
+
+def test_openai_unknown_model_falls_back_to_base_encoding(monkeypatch):
+    encoding = tiktoken.Encoding(
+        "fixture",
+        pat_str=r".+",
+        mergeable_ranks={bytes([i]): i for i in range(256)},
+        special_tokens={},
+    )
+    monkeypatch.setattr(tiktoken.registry, "ENCODINGS", {})
+    monkeypatch.setattr(token_counter, "_cached_vocabulary", lambda _: True)
+    lookups = []
+
+    def load(name):
+        lookups.append(name)
         if name == "o200k_base":
             raise LookupError(name)
-        if name == "cl100k_base":
-            return encoding
-        raise KeyError(name)
+        return encoding
 
-    monkeypatch.setattr(tiktoken, "get_encoding", get_encoding)
-
-    count = estimate_text_tokens(
-        text, provider_type="openai", model="future-gpt-model"
-    )
-
-    assert count == len(encoding.encode(text))
-    assert base_lookups == ["o200k_base", "cl100k_base"]
+    monkeypatch.setattr(tiktoken, "get_encoding", load)
+    text = "hello world"
+    token_counter._get_tiktoken_encoding.cache_clear()
+    try:
+        count = estimate_text_tokens(
+            text, provider_type="openai", model="future-gpt-model"
+        )
+        assert count == len(encoding.encode_ordinary(text))
+        assert lookups == ["o200k_base", "cl100k_base"]
+    finally:
+        token_counter._get_tiktoken_encoding.cache_clear()
 
 
 def test_non_openai_provider_uses_heuristic():

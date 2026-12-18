@@ -1396,6 +1396,7 @@ def load_prepared_pod_batch(
     publish: bool = True,
 ) -> tuple[ImportResult, object | None]:
     """Open or initialize a v2 source only after preparation, then publish once."""
+    from esdc.data_cache import bump_data_revision
     from esdc.source_publication import publish_committed_pod_sources
     from esdc.sqlite_runtime import configure_writer, require_wal_runtime
 
@@ -1547,6 +1548,7 @@ def load_prepared_pod_batch(
         conn.close()
         batch.cleanup_staging()
 
+    bump_data_revision(source_path)
     publication = None
     if publish:
         try:

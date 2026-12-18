@@ -2,7 +2,7 @@
 
 from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, Discriminator, Field, field_validator
+from pydantic import BaseModel, Discriminator, Field, field_validator, model_validator
 
 
 def normalize_content_type(v: str) -> str:
@@ -75,7 +75,7 @@ class ResponseInputMessageItem(BaseModel):
     """
 
     type: Literal["message"] = "message"
-    role: Literal["user", "assistant", "system"]
+    role: Literal["user", "assistant", "system", "developer"]
     content: str | list[FlexibleContentPart] | list[dict[str, Any]]
 
     model_config = {"extra": "allow"}
@@ -135,8 +135,8 @@ class ResponseInputItem(BaseModel):
     - function_call_output: tool result from client
     """
 
-    type: Literal["message", "function_call", "function_call_output"]
-    role: Literal["user", "assistant", "system"] | None = None
+    type: Literal["message", "reasoning", "function_call", "function_call_output"]
+    role: Literal["user", "assistant", "system", "developer"] | None = None
     content: Any = None
     call_id: str | None = None
     output: Any = None
@@ -147,45 +147,19 @@ class ResponseInputItem(BaseModel):
 
     model_config = {"extra": "allow"}
 
-    @field_validator("content", mode="before")
+    @model_validator(mode="before")
     @classmethod
-    def _normalize_content_field(cls, v: Any) -> Any:
-        """Normalize content to accept mixed string/dict arrays."""
-        if v is None:
-            return None
-        if isinstance(v, str):
-            return v
-        if isinstance(v, list):
-            result = []
-            for item in v:
-                if isinstance(item, str):
-                    result.append({"type": "input_text", "text": item})
-                elif isinstance(item, dict):
-                    result.append(item)
-                else:
-                    result.append({"type": "input_text", "text": str(item)})
-            return result
+    def _easy_input_message(cls, v: Any) -> Any:
+        """OpenAI's EasyInputMessageParam permits omission of type."""
+        if isinstance(v, dict) and "type" not in v and v.get("role") and "content" in v:
+            return {"type": "message", **v}
         return v
 
-    @field_validator("output", mode="before")
+    @field_validator("content", "output", mode="before")
     @classmethod
-    def _normalize_output_field(cls, v: Any) -> Any:
-        """Normalize output to accept mixed string/dict arrays."""
-        if v is None:
-            return None
-        if isinstance(v, str):
-            return v
-        if isinstance(v, list):
-            result = []
-            for item in v:
-                if isinstance(item, str):
-                    result.append({"type": "input_text", "text": item})
-                elif isinstance(item, dict):
-                    result.append(item)
-                else:
-                    result.append({"type": "input_text", "text": str(item)})
-            return result
-        return v
+    def _normalize_content_field(cls, v: Any) -> Any:
+        """Normalize both message and tool result content."""
+        return _normalize_content(v)
 
 
 class OutputTextContent(BaseModel):
@@ -252,7 +226,7 @@ class ResponseOutputItem(BaseModel):
     model_config = {"extra": "allow"}
 
     id: str
-    type: Literal["message", "function_call", "function_call_output"]
+    type: Literal["message", "reasoning", "function_call", "function_call_output"]
     status: Literal["in_progress", "completed", "failed", "incomplete"]
 
     role: Literal["assistant"] | None = None

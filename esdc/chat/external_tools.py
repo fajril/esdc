@@ -6,36 +6,39 @@ categories for the Responses API tool passthrough feature.
 When OpenWebUI sends a /responses request with `tools` parameter containing
 OpenTerminal tool definitions (run_command, write_file, etc.), ESDC categorizes
 them as external tools. Internal tools (execute_sql, get_schema, etc.) are
-executed server-side as before. External tools are not executed by ESDC;
-instead, when the LLM calls an external tool, a marker is returned which
-is converted to a function_call output item for OpenWebUI to handle.
+executed server-side. The graph hands accepted external calls back to the
+client with their original call IDs and arguments.
 """
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from typing import Any
+
+from esdc.chat.tool_registry import INTERNAL_TOOL_NAMES
 
 logger = logging.getLogger("esdc.chat.external_tools")
 
-INTERNAL_TOOL_NAMES: set[str] = {
-    "entity_resolver",
-    "knowledge_traversal",
-    "resolve_spatial",
-    "semantic_search",
-    "execute_sql",
-    "get_schema",
-    "list_tables",
-    "get_recommended_table",
-    "resolve_uncertainty_level",
-    "search_problem_cluster",
-    "get_timeseries_columns",
-    "get_resources_columns",
-    "list_available_models",
-    "Shell Executor",
-}
-
 EXTERNAL_TOOL_MARKER_PREFIX = "[EXTERNAL_TOOL_CALL:"
+
+
+def _external_specs(
+    tools: list[dict[str, Any]],
+) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Reserve all built-in names and bind only the first spec for each name."""
+    seen: set[str] = set()
+    for tool in tools:
+        func = tool.get("function", tool)
+        if not isinstance(func, dict):
+            continue
+        name = func.get("name")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if name in INTERNAL_TOOL_NAMES or name in seen:
+            continue
+        seen.add(name)
+        yield name, tool
 
 
 def categorize_tools(
@@ -62,13 +65,9 @@ def categorize_tools(
     if tools is None:
         return internal_names, external_names, external_specs
 
-    for tool in tools:
-        func_def = tool.get("function", tool)
-        name = func_def.get("name", "")
-
-        if name and name not in INTERNAL_TOOL_NAMES:
-            external_names.add(name)
-            external_specs.append(tool)
+    for name, spec in _external_specs(tools):
+        external_names.add(name)
+        external_specs.append(spec)
 
     logger.debug(
         "[EXTERNAL_TOOLS] Categorized: internal=%d, external=%d, external_names=%s",
@@ -85,49 +84,21 @@ def convert_external_specs_to_langchain(
 ) -> list:
     """Convert OpenAI-style function specs to LangChain tool format.
 
-    Creates StructuredTool objects that can be bound to LLMs but whose
-    execution is handled by the external_tool marker in tool_node.
-    The actual execution never happens — when the LLM calls an external
-    tool, tool_node returns a marker string which event_streamer detects
-    and converts to a function_call output item.
+    Keep the original JSON schema, including required fields and nested types.
+    The graph intercepts these calls before invocation. The marker callback
+    remains available for standalone callers of the converted tool.
     """
+    if not external_specs:
+        return []
+
     from langchain_core.tools import StructuredTool
-    from pydantic import create_model
 
     langchain_tools: list = []
 
-    for spec in external_specs:
+    for name, spec in _external_specs(external_specs):
         func = spec.get("function", spec)
-        name = func.get("name", "")
-        description = func.get("description", "")
-        parameters = func.get("parameters", {"type": "object", "properties": {}})
-
-        properties = parameters.get("properties", {})
-        required_fields = parameters.get("required", [])
-
-        field_definitions: dict[str, Any] = {}
-        for param_name, param_schema in properties.items():
-            param_type: type = str
-            if param_schema.get("type") == "integer":
-                param_type = int
-            elif param_schema.get("type") == "number":
-                param_type = float
-            elif param_schema.get("type") == "boolean":
-                param_type = bool
-
-            is_required = param_name in required_fields
-            if is_required:
-                field_definitions[param_name] = (
-                    param_type,
-                    param_schema.get("description", ""),
-                )
-            else:
-                field_definitions[param_name] = (
-                    param_type | None,
-                    param_schema.get("description", ""),
-                )
-
-        args_model = create_model(f"{name}Args", **field_definitions)
+        description = func.get("description") or ""
+        parameters = func.get("parameters") or {"type": "object", "properties": {}}
 
         def _make_external_fn(tool_name: str):
             async def _external_tool_callback(**kwargs):
@@ -139,7 +110,7 @@ def convert_external_specs_to_langchain(
             coroutine=_make_external_fn(name),
             name=name,
             description=description,
-            args_schema=args_model,
+            args_schema=parameters,
         )
         langchain_tools.append(tool)
 

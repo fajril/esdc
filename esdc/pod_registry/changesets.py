@@ -9,6 +9,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
+from esdc.data_cache import bump_data_revision
 from esdc.pod_registry.api_context import (
     PodImportError,
     read_pod_api_context,
@@ -519,6 +520,7 @@ def apply_changeset(
                     ).source_generation
         finally:
             conn.close()
+        bump_data_revision(path)
         return ChangesetResult(
             True,
             applied={kind: len(group) for kind, group in groups.items()},

@@ -17,6 +17,10 @@ def test_wheel_contains_and_loads_contract_and_sql_resources(tmp_path: Path) -> 
     shutil.copy2(repo_root / "pyproject.toml", staged_source / "pyproject.toml")
     shutil.copy2(repo_root / "LICENSE", staged_source / "LICENSE")
     shutil.copytree(repo_root / "esdc", staged_source / "esdc")
+    # A prior setuptools build leaves an importable tree under build/lib.
+    previous_build = staged_source / "build" / "lib" / "esdc"
+    previous_build.mkdir(parents=True)
+    shutil.copy2(staged_source / "esdc" / "__init__.py", previous_build)
     wheel_dir = tmp_path / "wheels"
     wheel_dir.mkdir()
     build_env = os.environ.copy()
@@ -37,12 +41,16 @@ def test_wheel_contains_and_loads_contract_and_sql_resources(tmp_path: Path) -> 
     wheel_path = next(wheel_dir.glob("*.whl"))
     with zipfile.ZipFile(wheel_path) as wheel:
         names = set(wheel.namelist())
+    assert not any(name.startswith("build/") for name in names)
     assert "esdc/schemas/pod.yaml" in names
     assert "esdc/sql/pod_registry_v2.sql" in names
     assert "esdc/sql/pod_reference_seed.sql" in names
     assert any(name.startswith("esdc/sql/") and name.endswith(".sql") for name in names)
 
     required_paths = [
+        "esdc/knowledge/guideline.yaml",
+        "esdc/chat/domain_knowledge/instance_graph_schema.yaml",
+        "esdc/chat/domain_knowledge/ksmi_schema.yaml",
         "esdc/model_settings.py",
         "esdc/model_runtime.py",
         "esdc/model_catalog.py",
@@ -61,6 +69,9 @@ def test_wheel_contains_and_loads_contract_and_sql_resources(tmp_path: Path) -> 
     ]
     for path in required_paths:
         assert path in names, f"missing packaged asset: {path}"
+    for manifest in (repo_root / "esdc/chat/skills").glob("*/skill.yaml"):
+        for asset in (manifest, manifest.with_name("instructions.md")):
+            assert asset.relative_to(repo_root).as_posix() in names
 
     for removed in (
         "esdc/chat/domain_knowledge/pod_schema.yaml",
@@ -84,6 +95,8 @@ def test_wheel_contains_and_loads_contract_and_sql_resources(tmp_path: Path) -> 
         "from esdc.pod_registry.migrations import initialize_registry_v2; "
         "from esdc.model_settings import default_model_settings; "
         "from esdc.model_config_conversion import convert_model_settings; "
+        "from esdc.knowledge.guideline import load_guideline, _DEFAULT_PATH; "
+        "assert 'pod' in load_guideline(_DEFAULT_PATH).entity_types; "
         "assert default_model_settings()['rerank']['enabled'] is False; "
         "assert convert_model_settings({}).config['model_settings_version'] == 1; "
         "contract = load_pod_contract(); "

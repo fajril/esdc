@@ -7,13 +7,15 @@ Ollama local and reliable empty-IMessage handling.
 
 import logging
 import time
+from contextlib import closing
 from typing import Any
 
 import ollama
 from langchain_ollama import ChatOllama
 
 from esdc.providers.base import ProviderConfig, _extract_model_info
-from esdc.providers.ollama import OllamaProvider
+from esdc.providers.metadata import active_build, metadata_timeout
+from esdc.providers.ollama import OllamaProvider, _merge_client_options
 
 logger = logging.getLogger(__name__)
 
@@ -69,13 +71,15 @@ class OllamaCloudProvider(OllamaProvider):
             client = ollama.Client(
                 host=base_url or cls.DEFAULT_BASE_URL,
                 headers=cls._auth_headers(api_key),
+                timeout=metadata_timeout(),
             )
             logger.debug(
                 "[INFERENCE] ollama_cloud_show | model=%s",
                 model,
             )
             show_start = time.perf_counter()
-            info = client.show(model)
+            with closing(client):
+                info = client.show(model)
             show_elapsed_ms = (time.perf_counter() - show_start) * 1000
             logger.debug(
                 "[INFERENCE] ollama_cloud_show_complete | model=%s | elapsed=%.2fms",
@@ -102,9 +106,11 @@ class OllamaCloudProvider(OllamaProvider):
         except Exception as exc:
             logger.warning(
                 "Failed to fetch context length: %s",
-                exc,
+                type(exc).__name__,
             )
 
+        if active_build.get() is not None:
+            return 0
         fallback = cls.get_context_length(model)
         logger.warning(
             "Using fallback context length: %s = %s tokens",
@@ -121,8 +127,10 @@ class OllamaCloudProvider(OllamaProvider):
             client = ollama.Client(
                 host=base_url or cls.DEFAULT_BASE_URL,
                 headers=cls._auth_headers(api_key),
+                timeout=metadata_timeout(),
             )
-            result = client.list()
+            with closing(client):
+                result = client.list()
             return [m.model for m in result.models if m.model is not None]
         except Exception:
             return []
@@ -175,17 +183,11 @@ class OllamaCloudProvider(OllamaProvider):
         else:
             kwargs["reasoning"] = True
 
-        client_kwargs: dict[str, Any] = {}
-        if effective_api_key:
-            client_kwargs["headers"] = {"Authorization": f"Bearer {effective_api_key}"}
-
+        _merge_client_options(kwargs, cls._auth_headers(effective_api_key))
         llm = ChatOllama(
             model=model,
             base_url=effective_base_url,
             temperature=temperature,
-            client_kwargs=client_kwargs if client_kwargs else None,
-            sync_client_kwargs={"timeout": 120},
-            async_client_kwargs={"timeout": 120},
             **kwargs,
         )
         ctx_len = cls.get_actual_context_length(

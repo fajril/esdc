@@ -462,10 +462,10 @@ class TestAstreamAgentEvents:
                 pass
 
     def test_default_recursion_limit(self):
-        """Test that DEFAULT_RECURSION_LIMIT is 100."""
+        """Allow startup, 50 agent/tool pairs and final synthesis."""
         from esdc.chat.event_streamer import DEFAULT_RECURSION_LIMIT
 
-        assert DEFAULT_RECURSION_LIMIT == 100
+        assert DEFAULT_RECURSION_LIMIT >= 105
 
 
 class TestImageMarkdownFallback:

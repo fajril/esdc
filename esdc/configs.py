@@ -964,14 +964,9 @@ class Config:
             }
 
         # Apply environment variable override (applies to all components)
-        if env_level:
-            logging_config["level"] = env_level
+        global_level = env_level or logging_config.get("level", "INFO")
 
-        # Get global level from config
-        global_level = logging_config.get("level", "INFO")
-
-        # Get component levels with defaults
-        # Priority: component level > env override > global level > component default
+        # Get component levels before applying the environment override.
         server_level = logging_config.get("server", {}).get("level")
         agent_level = logging_config.get("agent", {}).get("level")
         chat_level = logging_config.get("chat", {}).get("level")
@@ -990,7 +985,12 @@ class Config:
                 "max_size": logging_config.get("file", {}).get("max_size", "10MB"),
                 "backup_count": logging_config.get("file", {}).get("backup_count", 5),
             },
-            "server": {"level": server_level if server_level else "INFO"},
+            "server": {
+                **logging_config.get("server", {}),
+                "level": server_level or global_level,
+            },
+            "console": dict(logging_config.get("console", {})),
+            "tools": dict(logging_config.get("tools", {})),
             "agent": {"level": agent_level if agent_level else "DEBUG"},
             "chat": {"level": chat_level if chat_level else "WARNING"},
         }

@@ -60,7 +60,7 @@ class TestResolveSpatialCaching:
         ):
             mock_cache = MagicMock()
             mock_cache_fn.return_value = mock_cache
-            mock_cache.__contains__ = MagicMock(return_value=False)
+            mock_cache.get.side_effect = lambda key, default: default
             mock_cache.set = MagicMock()
 
             mock_resolver = MagicMock()
@@ -107,8 +107,7 @@ class TestResolveSpatialCaching:
         with patch("esdc.chat.tools._get_tool_cache") as mock_cache_fn:
             mock_cache = MagicMock()
             mock_cache_fn.return_value = mock_cache
-            mock_cache.__contains__ = MagicMock(return_value=True)
-            mock_cache.__getitem__ = MagicMock(return_value=cached_result)
+            mock_cache.get.return_value = cached_result
 
             result = resolve_spatial.invoke(
                 {
@@ -122,6 +121,8 @@ class TestResolveSpatialCaching:
             parsed = json.loads(result)
             assert parsed["status"] == "success"
             assert parsed["nearby_fields"][0]["field_name"] == "CachedResult"
+            mock_cache.get.assert_called_once()
+            mock_cache.__contains__.assert_not_called()
 
 
 class TestInvalidateToolCache:
@@ -133,10 +134,12 @@ class TestInvalidateToolCache:
 
         assert callable(invalidate_tool_cache)
 
-    def test_invalidate_tool_cache_clears_cache(self):
+    def test_invalidate_tool_cache_clears_cache(self, isolated_config):
         """invalidate_tool_cache should clear the module-level cache."""
         with patch("esdc.chat.tools._tool_cache") as mock_cache:
             from esdc.chat.tools import invalidate_tool_cache
+            from esdc.configs import Config
 
+            mock_cache.directory = str(Config.get_cache_dir() / "tool_results")
             invalidate_tool_cache()
             mock_cache.clear.assert_called_once()

@@ -49,6 +49,52 @@ def test_not_available_before_learn(mock_graph):
     assert "esdc corpus learn" in out["message"]
 
 
+def test_live_graph_rebuilds_after_knowledge_and_database_updates(
+    tmp_path, monkeypatch, sqlite_conn, duck_conn
+):
+    """A negative lookup expires on learning; an unrelated mirror cannot replace it."""
+    from esdc.chat.domain_knowledge.instance_graph import InstanceGraphManager
+    from esdc.chat.tools import _get_instance_graph
+    from esdc.configs import Config
+    from esdc.data_cache import bump_data_revision
+    from esdc.knowledge.linker import run_deterministic_linking
+    from esdc.knowledge.store import KnowledgeStore
+
+    monkeypatch.setattr(Config, "get_db_dir", lambda: tmp_path)
+    InstanceGraphManager.reset_for_tests()
+    try:
+        graph = _get_instance_graph()
+        assert not graph.is_available()
+        store = KnowledgeStore(sqlite_conn)
+        store.ensure_tables()
+        run_deterministic_linking(sqlite_conn, duck_conn, store)
+        sqlite_conn.commit()
+        bump_data_revision(tmp_path / "esdc.sqlite")
+        assert _get_instance_graph().is_available()
+        result = graph.find("Duri Steamflood", entity_type="project")
+        assert result[0]["entity_id"] == PROJECT_DURI
+        bump_data_revision(tmp_path / "esdc.duckdb")
+        assert (
+            _get_instance_graph().find("Duri Steamflood", entity_type="project")
+            == result
+        )
+        sqlite_conn.execute("UPDATE pod_registry_state SET knowledge_generation=NULL")
+        sqlite_conn.commit()
+        assert not _get_instance_graph().is_available()
+    finally:
+        InstanceGraphManager.reset_for_tests()
+
+
+def test_exploring_without_knowledge_does_not_create_sqlite(tmp_path, monkeypatch):
+    from esdc.chat.tools import _get_knowledge_context
+    from esdc.configs import Config
+
+    monkeypatch.setattr(Config, "get_db_dir", lambda: tmp_path)
+    monkeypatch.setattr(Config, "get_chat_db_path", lambda: tmp_path / "missing.duckdb")
+    assert _get_knowledge_context("pod", "PL-0") == (None, [])
+    assert not list(tmp_path.iterdir())
+
+
 @patch("esdc.chat.tools._get_knowledge_context")
 @patch("esdc.chat.tools._get_instance_graph")
 def test_success_bundles_dossier_neighbors_claims(mock_graph, mock_ctx):

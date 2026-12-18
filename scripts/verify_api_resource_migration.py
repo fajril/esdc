@@ -689,9 +689,6 @@ def run_rehearsal(
             if ts_exists
             else ()
         )
-    baseline_untouched_timeseries = _untouched_timeseries_digest(
-        baseline / "esdc.duckdb", fixture_years, baseline_timeseries_columns
-    )
     baseline_empty_timeseries = _timeseries_year_digest(
         baseline / "esdc.duckdb", empty_timeseries_years, baseline_timeseries_columns
     )
@@ -798,8 +795,8 @@ def run_rehearsal(
             "sql_cache_dir": str(local_sql_cache.directory),
             "tool_cache_dir": str(local_tool_cache.directory),
         }
-        import esdc.esdc as cli_module
         import esdc.analytics_rebuild as publication_module
+        import esdc.esdc as cli_module
         from esdc.analytics_rehearsal import (
             current_pod_fixture_bodies,
             pod_fixture_body,
@@ -1782,8 +1779,9 @@ def run_rehearsal(
 
                     sql_cache = chat_tools._get_cache()
                     tool_cache = chat_tools._get_tool_cache()
-                    sql_cache.set("t6-c1-recovery-probe", "invalidate after rebuild")
-                    tool_cache.set("t6-c1-recovery-probe", "invalidate after rebuild")
+                    probe_key = "t6-c1-recovery-probe"
+                    sql_cache.set(probe_key, "invalidate after rebuild")
+                    tool_cache.set(probe_key, "invalidate after rebuild")
                     before_caches = {
                         "sql": get_sql_cache_stats(),
                         "tools": get_tool_cache_stats(),
@@ -1959,10 +1957,12 @@ def run_rehearsal(
                         raise AssertionError(
                             "API-free pair rebuild did not restore fixture-derived FTS"
                         )
+                    # Live readers keep their handles during a rebuild. Verify
+                    # invalidation from those readers as well as the stats below.
                     if (
                         len(api_calls) != before_rebuild_calls
-                        or chat_tools._sql_cache is not None
-                        or chat_tools._tool_cache is not None
+                        or probe_key in sql_cache
+                        or probe_key in tool_cache
                         or cast(dict[str, object], after_caches["sql"]).get(
                             "entries", 0
                         )

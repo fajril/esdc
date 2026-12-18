@@ -71,12 +71,12 @@ class AzureOpenAIProvider(Provider):
             model = cls.get_default_model()
 
         effective_api_key = api_key or ""
-        azure_endpoint = ""
+        azure_endpoint = kwargs.pop("base_url", None) or ""
         api_version = "2024-02-01"
 
         if config:
             effective_api_key = effective_api_key or config.api_key
-            azure_endpoint = config.base_url or ""
+            azure_endpoint = azure_endpoint or config.base_url or ""
             if config.oauth:
                 api_version = config.oauth.get("api_version", api_version)
 

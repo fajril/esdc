@@ -8,6 +8,8 @@ every client is built from config shape and exercised through a fake transport.
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
 
 import duckdb
@@ -61,6 +63,56 @@ def test_no_in_process_seam_remains():
     """The retired loader is removed, not quietly aliased to the HTTP client."""
     for name in ("InternalEmbedder", "_get_model", "_close_model", "_model"):
         assert not hasattr(emb, name), name
+
+
+def test_warmup_uses_configured_service(monkeypatch):
+    client = MagicMock()
+    monkeypatch.setattr(emb, "get_embedder", lambda: client)
+    emb.warmup_embeddings()
+    client.generate_embedding.assert_called_once_with(emb.PROBE_TEXT)
+
+
+def test_service_admission_is_shared_and_released_on_error(monkeypatch):
+    started, resume = threading.Event(), threading.Event()
+
+    def post(*args, **kwargs):
+        started.set()
+        assert resume.wait(timeout=5)
+        raise ConnectionError()
+
+    monkeypatch.setattr(emb, "_embedding_slots", threading.BoundedSemaphore(1))
+    monkeypatch.setattr(emb.requests, "post", post)
+    client = emb.OpenAIEmbedder("http://example", "model", batch_size=1)
+    other = emb.OllamaEmbedder(model="model")
+    monkeypatch.setattr(
+        other._batch_mgr, "generate_embeddings_batch", MagicMock(return_value=[[1.0]])
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        work = pool.submit(client.generate_embedding, "one")
+        try:
+            assert started.wait(timeout=5)
+            with pytest.raises(emb.EmbeddingBusyError):
+                other.generate_embeddings_batch(["two"])
+            assert other.generate_embeddings_batch([]) == []
+        finally:
+            resume.set()
+        with pytest.raises(emb.EmbeddingError):
+            work.result(timeout=5)
+    assert other.generate_embeddings_batch(["three"]) == [[1.0]]
+
+
+def test_expired_worker_skips_service_request(monkeypatch):
+    from esdc import sql_worker
+
+    post = MagicMock()
+    monkeypatch.setattr(emb.requests, "post", post)
+    monkeypatch.setattr(
+        sql_worker, "check_cancelled", MagicMock(side_effect=[None, TimeoutError])
+    )
+    client = emb.OpenAIEmbedder("http://example", "model", batch_size=1)
+    with pytest.raises(TimeoutError):
+        client.generate_embedding("expired")
+    post.assert_not_called()
 
 
 def test_corpus_shim_reexports_the_contract():

@@ -155,6 +155,28 @@ def test_contract_declares_complete_input_and_api_columns_in_order():
     )
 
 
+def test_contract_cache_is_content_keyed_and_isolates_nested_data(tmp_path, monkeypatch):
+    from esdc.pod_registry import contract
+
+    schema = tmp_path / "schemas" / "pod.yaml"
+    schema.parent.mkdir()
+    source = contract.files("esdc").joinpath("schemas").joinpath("pod.yaml")
+    original = source.read_text(encoding="utf-8")
+    schema.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(contract, "files", lambda package: tmp_path)
+    first = contract.load_pod_contract()
+    first.exceptions[0]["columns"].clear()
+    assert contract.load_pod_contract().exceptions[0]["columns"] == [
+        "pod_id",
+        "pod_order_no",
+    ]
+    schema.write_text(
+        original.replace("contract_version: 2", "contract_version: 3"), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="unsupported packaged POD contract"):
+        contract.load_pod_contract()
+
+
 def test_missing_required_table_is_distinct_from_present_empty_table():
     load_pod_contract, validate, batch_type = _api()
     contract = load_pod_contract()

@@ -8,7 +8,11 @@ from __future__ import annotations
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from esdc.model_catalog import ModelCatalog, ModelEntry
+
+pytestmark = pytest.mark.usefixtures("isolated_config")
 
 
 @patch("esdc.config_wizard.rich_print")

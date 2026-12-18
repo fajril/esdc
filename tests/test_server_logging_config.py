@@ -1,6 +1,7 @@
 """Test logging configuration module."""
 
-from unittest.mock import MagicMock, patch
+import logging
+from unittest.mock import patch
 
 import pytest
 
@@ -52,19 +53,20 @@ class TestSetupServerLogging:
             },
         }
 
-        # Create mock Config class
-        mock_config_class = MagicMock()
-        mock_config_class.get_config_dir.return_value = tmp_path
-
-        # Patch the import inside the function
-        with patch.dict(
-            "sys.modules", {"esdc.configs": MagicMock(Config=mock_config_class)}
+        # Server setup replaces package handlers and disables propagation.
+        # Keep pytest's logging tree intact for subsequent tests.
+        manager = logging.Manager(logging.RootLogger(logging.WARNING))
+        with (
+            patch("esdc.configs.Config.get_config_dir", return_value=tmp_path),
+            patch("logging.getLogger", manager.getLogger),
         ):
-            # This should create logger
             logger = setup_server_logging(config)
-
-            assert logger is not None
+        try:
             assert logger.name == "esdc.server"
+            assert (tmp_path / "test_server.log").exists()
+        finally:
+            for handler in logger.handlers:
+                handler.close()
 
     def test_get_request_logger(self):
         """Verify get_request_logger returns logger."""

@@ -7,7 +7,6 @@ from pathlib import Path
 import typer
 
 from esdc.config_fields import format_config_value
-from esdc.config_wizard import run_wizard
 from esdc.configs import Config
 from esdc.model_settings import ModelTarget, TaskAssignment, with_chat_primary
 
@@ -181,6 +180,8 @@ def configs(
         for key in sorted(flat.keys()):
             print(f"  {key} = {format_config_value(key, flat[key])}")
         return
+
+    from esdc.config_wizard import run_wizard
 
     run_wizard()
 

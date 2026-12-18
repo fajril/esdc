@@ -97,7 +97,7 @@ class QueryClassifier:
                 r"sumber\s+daya\s+prospective",
                 r"sumber\s+daya\s+eksplorasi",
             ],
-            "columns": ["rec_oc", "rec_an", "rec_oil", "rec_ga", "rec_gn"],
+            "columns": ["rec_oc_risked", "rec_an_risked"],
             "tables": ["field_resources", "wa_resources", "project_resources"],
             "project_class": "Prospective",
         },
@@ -146,7 +146,8 @@ class QueryClassifier:
     # Entity detection patterns
     ENTITY_PATTERNS = {
         "project_name": [
-            r"(?:proyek|project)\s+(.+?)(?=\s+(?:tahun|year|di|pada|oleh|operator|untuk|dengan|dan)\b|$)",
+            r"(?:proyek|project)\s+(?!remarks?\b|level\b|class\b|stage\b)"
+            r"(.+?)(?=\s+(?:tahun|year|di|pada|oleh|operator|untuk|dengan|dan)\b|$)",
         ],
         "field_name": [
             r"(?:lapangan|field)\s+(.+?)(?=\s+(?:tahun|year|di|pada|oleh|operator|untuk|dengan|dan|wk|wilayah\s+kerja)\b|$)",
@@ -175,6 +176,11 @@ class QueryClassifier:
 
     # Conceptual patterns (need semantic search)
     CONCEPTUAL_PATTERNS = {
+        "project_remarks": [
+            r"\b(?:project[ _])?remarks?\b",
+            r"\b(?:isu|masalah|kendala)\s+(?:teknis|ekonomi|proyek|project)\b",
+            r"\bproblem[ _]clusters?\b",
+        ],
         "economic_issues": [
             r"tidak\s+ekonomis",
             r"economic\s+issue",
@@ -203,7 +209,7 @@ class QueryClassifier:
     # Document patterns (surat, MoM, berita acara, official correspondence)
     DOCUMENT_PATTERNS = {
         "document_types": [
-            r"surat\s+(?:tentang|perihal|persetujuan|keputusan|rekomendasi)",
+            r"\b(?:surat|dokumen|documents?)\b",
             r"\bmom\b",
             r"minutes\s+of\s+meeting",
             r"berita\s+acara",
@@ -229,7 +235,7 @@ class QueryClassifier:
     # Spatial patterns
     SPATIAL_PATTERNS = {
         "proximity": [
-            r"dekatin",
+            r"\bdekat(?:in)?\b",
             r"near",
             r"terdekat",
             r"closest",
@@ -261,6 +267,10 @@ class QueryClassifier:
         Returns:
             QueryClassification with type, confidence, and suggestions
         """
+        if len(query) > 4096:
+            return QueryClassification(
+                QueryType.AMBIGUOUS, 0.5, {}, None, [], "Long input."
+            )
         query_lower = query.lower()
         detected_entities = self._extract_entities(query_lower)
 
@@ -318,12 +328,22 @@ class QueryClassifier:
 
         # Check for year transition queries
         if self._matches_year_transition(query_lower):
+            profile = any(
+                re.search(pattern, query_lower)
+                for pattern in self.SIMPLE_PATTERNS["production_profile"]["patterns"]
+            )
             return QueryClassification(
                 query_type=QueryType.YEAR_TRANSITION,
                 confidence=0.85,
                 detected_entities=detected_entities,
-                suggested_table="project_resources",
-                suggested_columns=["project_class", "report_year"],
+                suggested_table=self._suggest_table(
+                    "production_profile", detected_entities
+                )
+                if profile
+                else "project_resources",
+                suggested_columns=["year", "report_year", "tpf_oc", "tpf_an"]
+                if profile
+                else ["project_class", "report_year"],
                 reason="Year-over-year transition/comparison query detected",
             )
 
@@ -417,6 +437,8 @@ class QueryClassifier:
 
     def _suggest_table(self, query_category: str, entities: dict[str, str]) -> str:
         """Suggest optimal table based on query type and entities."""
+        if query_category == "inplace":
+            return "project_resources"
         _resource_categories = (
             "reserves",
             "resources",
@@ -445,6 +467,8 @@ class QueryClassifier:
         if query_category in _resource_categories:
             return "field_resources"
 
+        if query_category == "production_profile":
+            return "field_timeseries"
         return "project_resources"
 
     def _matches_year_transition(self, query: str) -> bool:
@@ -591,6 +615,13 @@ def route_query(query: str, *, conversation_context: str = "") -> RoutingDecisio
     complete route, so a stale KSMI/document topic cannot override an explicit
     new request.
     """
+    if len(query) > 4096:
+        return RoutingDecision(
+            QueryClassifier().classify(query),
+            ("Entity Resolver", "Schema Inspector", "Table Lister"),
+            (),
+            (),
+        )
     normalized = re.sub(r"\s+", " ", query.strip().lower())
     classification = QueryClassifier().classify(normalized)
     if _needs_conversation_context(normalized, classification) and (
@@ -617,7 +648,7 @@ def route_query(query: str, *, conversation_context: str = "") -> RoutingDecisio
         level = _explicit_ksmi_level(normalized)
         is_transition = bool(
             re.search(r"\b(?:transisi|transition|berpindah|pindah)\b", normalized)
-            or re.search(r"\bke\s+(?:e[0-8]|x[0-6]|a[12])\b", normalized)
+            or re.search(r"\b(?:ke|menjadi|to)\s+(?:e[0-8]|x[0-6]|a[12])\b", normalized)
         )
         if is_transition and level:
             tools = ["Knowledge Traversal"]
@@ -662,9 +693,7 @@ def route_query(query: str, *, conversation_context: str = "") -> RoutingDecisio
         else:
             topic = "level" if level else "definition"
         knowledge = (
-            [KnowledgeRequest(topic, level)]
-            if level
-            else [KnowledgeRequest(topic)]
+            [KnowledgeRequest(topic, level)] if level else [KnowledgeRequest(topic)]
         )
         tools = ["Knowledge Traversal"]
         if _KSMI_RECORD_TERMS.search(normalized) and not is_transition:
@@ -677,6 +706,14 @@ def route_query(query: str, *, conversation_context: str = "") -> RoutingDecisio
             visualization=visualization,
         )
 
+    if (classification.suggested_table or "").endswith("_timeseries"):
+        return RoutingDecision(
+            classification,
+            ("Timeseries Column Guide", "SQL Executor"),
+            ("resource_sql",),
+            (),
+            visualization=visualization,
+        )
     if classification.query_type == QueryType.SIMPLE_FACTUAL:
         return RoutingDecision(
             classification,
@@ -797,7 +834,11 @@ def format_classification_for_prompt(classification: QueryClassification) -> str
     lines.append("### Execution Strategy")
 
     if classification.query_type == QueryType.SIMPLE_FACTUAL:
-        lines.append("**Write SQL directly using the schema above.**")
+        if (classification.suggested_table or "").endswith("_timeseries"):
+            lines.append("Check Timeseries Column Guide before SQL Executor.")
+        else:
+            lines.append("Use simple_data_query for supported aggregates.")
+        lines.append("On failure, verify with newly available tools before retrying.")
         lines.append("- DO NOT call entity_resolver")
         lines.append("- DO NOT call get_recommended_table")
         lines.append("- DO NOT call get_resources_columns")
@@ -810,25 +851,30 @@ def format_classification_for_prompt(classification: QueryClassification) -> str
         lines.append(
             "- Compare both years in a single query (avoid sequential queries)"
         )
-        lines.append("- Use `report_year IN (year1, year2)` with GROUP BY report_year")
+        if (classification.suggested_table or "").endswith("_timeseries"):
+            lines.append(
+                "Check Timeseries Column Guide; compare forecast `year` in one WAP."
+            )
+        else:
+            lines.append(
+                "- Use `report_year IN (year1, year2)` with GROUP BY report_year; "
+                "match the same project_id."
+            )
         lines.append("- DO NOT query one year then another — combine them")
-        lines.append(
-            "- Example: `SUM(CASE WHEN report_year=2024 THEN rec_oc END)"
-            " as y2024, SUM(CASE WHEN report_year=2025 THEN rec_oc END)"
-            " as y2025`"
-        )
 
     elif classification.query_type == QueryType.CONCEPTUAL:
         lines.append("**This is a conceptual query about issues/problems.**")
         lines.append("1. Call semantic_search(query, filters) FIRST")
         lines.append("2. WAIT for results")
-        lines.append("3. Use returned project_ids to write execute_sql")
+        lines.append("3. Verify returned project_ids with sql_executor.")
+        lines.append("Disclose fallback_to_fts when semantic retrieval is unavailable.")
 
     elif classification.query_type == QueryType.SPATIAL:
         lines.append("**This is a spatial query.**")
-        lines.append("1. Call resolve_spatial(query_type, target, radius_km)")
+        lines.append("1. Call spatial_resolver(query_type, target, radius_km)")
+        lines.append("Include wk_name when a working area is specified.")
         lines.append("2. WAIT for results")
-        lines.append("3. Use returned entity IDs in execute_sql")
+        lines.append("3. Use returned entity IDs in sql_executor")
 
     elif classification.query_type == QueryType.COMPLEX_FACTUAL:
         lines.append("**Entity resolution may be needed.**")
@@ -840,22 +886,22 @@ def format_classification_for_prompt(classification: QueryClassification) -> str
     elif classification.query_type == QueryType.DOCUMENT:
         lines.append("**This is a document query (surat/MoM/berita acara).**")
         lines.append(
-            "- Call search_documents(query, [doc_type/doc_topic/year filters]) FIRST"
+            "- For excerpts call document_search with query and filters."
         )
         lines.append("- DO NOT call entity_resolver — it cannot find documents")
         lines.append(
-            "- Use read_document(doc_id) for full text when comparing or quoting"
+            "- Use document_reader(doc_id) for full text; page with offset=next_offset."
         )
         lines.append(
             "- If no results: tell the user no matching documents are ingested"
         )
         lines.append(
             "- For 'berapa dokumen / dokumen apa saja / dokumen mana saja': "
-            "call aggregate_documents, NOT search_documents (which returns "
+            "call document_aggregator, NOT document_search (which returns "
             "only the top few)"
         )
         lines.append(
-            "- aggregate_documents returns an exact `count` plus separate "
+            "- document_aggregator returns an exact `count` plus separate "
             "`semantic_candidates`; report the count as the answer and the "
             "candidates as related documents, never summed"
         )

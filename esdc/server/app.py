@@ -1,7 +1,11 @@
 """FastAPI application factory and uvicorn entrypoint."""
 
-# Standard library
+import asyncio
 import logging
+import os
+import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import uvicorn
 
@@ -13,14 +17,53 @@ from fastapi.responses import JSONResponse
 # Local
 from esdc.configs import Config
 from esdc.phoenix import setup_phoenix_tracing
-from esdc.server.logging_config import setup_server_logging
+from esdc.server.limits import GenerationMiddleware, ServeLimits
+from esdc.server.logging_config import queued_logging, setup_server_logging
 from esdc.server.routes import router
 
 # Logger
 logger = logging.getLogger("esdc.server")
 
 
-def create_app() -> FastAPI:
+@asynccontextmanager
+async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Own loop-bound resources in the worker that serves requests."""
+    from esdc.server.runtime import ServerRuntime
+
+    runtime = ServerRuntime()
+    app.state.runtime = runtime
+    loop = asyncio.get_running_loop()
+
+    def sample_lag(expected: float) -> None:
+        nonlocal sample
+        now = loop.time()
+        app.state.event_loop_lag_ms = max(0.0, (now - expected) * 1000)
+        if app.state.event_loop_lag_ms >= 100:
+            logger.warning("event_loop_lag_ms=%.2f", app.state.event_loop_lag_ms)
+        sample = loop.call_later(1, sample_lag, now + 1)
+
+    sample = loop.call_later(1, sample_lag, loop.time() + 1)
+    try:
+        if os.getenv("ESDC_SERVE_WARM_PROVIDERS", "").lower() in {"1", "true", "yes"}:
+            from esdc.server.execution import warmup_providers
+
+            started = time.monotonic()
+            await warmup_providers(runtime, app.state.limits.max_output_tokens)
+            logger.info("provider_warmup_ms=%.2f", 1000 * (time.monotonic() - started))
+        if os.getenv("ESDC_SERVE_WARM_EMBEDDINGS", "").lower() in {"1", "true", "yes"}:
+            from esdc.embedders import warmup_embeddings
+
+            started = time.monotonic()
+            await asyncio.to_thread(warmup_embeddings)
+            logger.info("embedding_warmup_ms=%.2f", 1000 * (time.monotonic() - started))
+        yield
+    finally:
+        sample.cancel()
+        app.state.runtime = None
+        await runtime.aclose()
+
+
+def create_app(*, limits: ServeLimits | None = None) -> FastAPI:
     """Create FastAPI application with CORS middleware.
 
     Returns:
@@ -32,7 +75,12 @@ def create_app() -> FastAPI:
         version="0.4.0",
         docs_url="/docs",
         redoc_url="/redoc",
+        lifespan=_lifespan,
     )
+    app.state.runtime = None
+    app.state.event_loop_lag_ms = 0.0
+    app.state.limits = limits or ServeLimits.from_env()
+    app.add_middleware(GenerationMiddleware, limits=app.state.limits)
 
     # Add CORS middleware
     app.add_middleware(
@@ -41,6 +89,7 @@ def create_app() -> FastAPI:
         allow_credentials=True,
         allow_methods=["*"],
         allow_headers=["*"],
+        expose_headers=["X-Request-ID", "Retry-After"],
     )
 
     # Include routes with /v1 prefix
@@ -48,20 +97,14 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(Exception)
     async def generic_exception_handler(request, exc):
-        """Handle generic exceptions with full context."""
-        import traceback
-
-        error_msg = f"Unhandled exception: {type(exc).__name__}: {str(exc)}"
-        stack_trace = traceback.format_exc()
-
-        logger.error(f"[EXCEPTION] {error_msg}")
-        logger.error(f"[STACK TRACE]\n{stack_trace}")
+        """Keep raw provider exceptions out of public responses."""
+        logger.exception("Unhandled exception: %s", type(exc).__name__)
 
         return JSONResponse(
             status_code=500,
             content={
                 "error": {
-                    "message": str(exc),
+                    "message": "Internal server error",
                     "type": type(exc).__name__,
                     "detail": "Check server logs for full traceback",
                 }
@@ -72,49 +115,30 @@ def create_app() -> FastAPI:
 
 
 def run_server(
-    host: str = "0.0.0.0", port: int = 3334, log_level: str = "info"
+    host: str = "0.0.0.0", port: int = 3334, log_level: str | None = None
 ) -> None:
     """Run the web server.
 
     Args:
         host: Server host address
         port: Server port
-        log_level: Uvicorn log level
+        log_level: Optional override for Uvicorn and application logs
     """
     # Initialize configuration
-    Config.init_config()
+    if not Config.get_config_file().exists():
+        Config.init_config()
+    configured = setup_server_logging(level=log_level)
     setup_phoenix_tracing()
-
-    # Setup proper logging configuration
-    setup_server_logging(
-        {
-            "level": "DEBUG",
-            "server": {
-                "level": "DEBUG",
-                "file": {
-                    "enabled": True,
-                    "path": "logs/esdc_server.log",
-                    "max_size": "10MB",
-                    "backup_count": 5,
-                },
-                "console": {
-                    "enabled": True,
-                    "level": "DEBUG",
-                },
-            },
-        }
-    )
-
-    # Create FastAPI app
     app = create_app()
-
-    logger.info(f"Starting ESDC server on http://{host}:{port}")
-    logger.info(f"API documentation available at http://{host}:{port}/docs")
-
-    # Run server
-    uvicorn.run(
-        app,
-        host=host,
-        port=port,
-        log_level=log_level,
-    )
+    uvicorn_level: str | int = logging.getLevelName(configured.level).lower()
+    if configured.level > logging.CRITICAL:
+        uvicorn_level = configured.level
+    elif log_level and log_level.lower() == "trace":
+        uvicorn_level = "trace"
+    with queued_logging(configured):
+        uvicorn.run(
+            app,
+            host=host,
+            port=port,
+            log_level=uvicorn_level,
+        )

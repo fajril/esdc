@@ -11,6 +11,7 @@ from esdc.server.responses_events import (
     TRUNCATION_SUFFIX,
     create_function_call_output_item,
     create_response_completed_event,
+    create_response_failed_event,
     create_response_incomplete_event,
     format_sse_event,
     slim_output_items,
@@ -107,6 +108,17 @@ class TestSlimOutputItems:
         assert slimmed[0]["summary"][0]["text"].endswith(TRUNCATION_SUFFIX)
         assert slimmed[1]["content"][0]["text"] == "answer"
 
+    def test_even_oversized_previews_preserve_final_answer_and_indices(self):
+        items = [
+            create_function_call_output_item(f"fco_{i}", f"call_{i}", "\0" * 40_000)
+            for i in range(50)
+        ]
+        items.append(_message_item("final answer"))
+        slimmed = slim_output_items(items)
+        assert [item["id"] for item in slimmed] == [item["id"] for item in items]
+        assert slimmed[-1] == items[-1]
+        assert len(json.dumps(slimmed).encode()) <= MAX_SSE_EVENT_BYTES
+
     def test_oversized_function_call_arguments_slimmed(self):
         items = [
             {
@@ -121,10 +133,25 @@ class TestSlimOutputItems:
         ]
         slimmed = slim_output_items(items, MAX_SSE_EVENT_BYTES)
         assert len(json.dumps(slimmed).encode("utf-8")) <= MAX_SSE_EVENT_BYTES
-        assert slimmed[0]["arguments"].endswith(TRUNCATION_SUFFIX)
+        # No malformed partial JSON for clients to try to execute. The full
+        # arguments are carried in the call's preceding delta events.
+        assert slimmed[0]["arguments"] == ""
+        assert slimmed[0]["arguments_omitted"] is True
+        assert json.loads(items[0]["arguments"]) == {"q": "y" * 200_000}
 
 
 class TestTerminalEventSizeGuard:
+    def test_failed_event_bounds_escaped_error_and_preserves_correlation(self):
+        error = {"type": "timeout", "message": "\0中😀" * 40_000}
+        event = create_response_failed_event(18, "resp_x", "iris", error)
+        frame = format_sse_event(event)
+        assert len(frame.encode("utf-8")) <= SSE_LINE_BYTE_LIMIT
+        parsed = json.loads(frame.split("data: ", 1)[1])
+        assert parsed["sequence_number"] == 18
+        assert parsed["response"]["id"] == "resp_x"
+        assert parsed["response"]["error"]["message"].endswith(TRUNCATION_SUFFIX)
+        assert error["message"] == "\0中😀" * 40_000
+
     def test_completed_event_fits_sse_line_limit(self):
         # Regression: aiohttp clients (Open WebUI) reject SSE lines > 131072 bytes.
         items = [

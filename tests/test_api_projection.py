@@ -26,6 +26,8 @@ from esdc.api_snapshot import (
 )
 from esdc.chat.tools import (
     _execute_sql_sync,
+    _get_cache,
+    _get_tool_cache,
     invalidate_tool_cache,
     reset_sql_cache,
 )
@@ -109,20 +111,6 @@ def _project_names(path: Path) -> list[str]:
         ]
     finally:
         conn.close()
-
-
-class _FailingSqlCache:
-    """Minimal stand-in for a diskcache handle whose clear fails."""
-
-    def __init__(self) -> None:
-        self.clear_calls = 0
-
-    def clear(self) -> None:
-        self.clear_calls += 1
-        raise OSError("cache clear failed")
-
-    def close(self) -> None:  # pragma: no cover - clear raises first
-        pass
 
 
 def test_publish_omits_geometry_columns_and_builds_analytics(tmp_path: Path) -> None:
@@ -542,8 +530,9 @@ def test_checkpoint_failure_leaves_new_projection_readable_and_stale(
         conn.close()
 
 
+@pytest.mark.parametrize("family", ["sql", "tools"])
 def test_cache_clear_failure_propagates_and_marks_snapshot_stale(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, family: str
 ) -> None:
     monkeypatch.setenv("ESDC_CONFIG_DIR", str(tmp_path / "config"))
     reset_sql_cache()
@@ -554,16 +543,22 @@ def test_cache_clear_failure_propagates_and_marks_snapshot_stale(
     before_revision = _seed(sqlite_path, project_name="Before")
     publish_project_resources(duckdb_path, sqlite_path, before_revision)
 
-    failing = _FailingSqlCache()
-    monkeypatch.setattr("esdc.chat.tools._sql_cache", failing)
+    cache = _get_cache() if family == "sql" else _get_tool_cache()
+    invalidate = reset_sql_cache if family == "sql" else invalidate_tool_cache
+    calls = []
 
-    with pytest.raises(OSError, match="cache clear failed"):
-        reset_sql_cache()
-    assert failing.clear_calls == 1
+    def fail_clear() -> None:
+        calls.append(family)
+        raise OSError("cache clear failed")
+
+    monkeypatch.setattr(cache, "clear", fail_clear)
+    assert invalidate() is False
+    assert calls == [family]
 
     after_revision = _seed(sqlite_path, project_name="After")
     with pytest.raises(RuntimeError, match="cache invalidation failure"):
         publish_project_resources(duckdb_path, sqlite_path, after_revision)
+    assert calls == [family, family]
 
     conn = sqlite3.connect(sqlite_path)
     try:

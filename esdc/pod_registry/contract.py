@@ -5,9 +5,11 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time
 from decimal import Decimal, InvalidOperation
+from functools import lru_cache
 from importlib.resources import files
 from numbers import Integral, Real
 from typing import Any
@@ -208,7 +210,14 @@ def _table_from_data(data: Mapping[str, Any]) -> TableContract:
 def load_pod_contract() -> PodContract:
     """Load the packaged, versioned contract without consulting local references."""
     schema_path = files("esdc").joinpath("schemas").joinpath("pod.yaml")
-    payload = yaml.safe_load(schema_path.read_text(encoding="utf-8"))
+    # Registry checks may load this several times in one transaction. Cache
+    # only the exact packaged text; nested mappings and lists are caller-owned.
+    return deepcopy(_parse_pod_contract(schema_path.read_text(encoding="utf-8")))
+
+
+@lru_cache(maxsize=1)
+def _parse_pod_contract(text: str) -> PodContract:
+    payload = yaml.safe_load(text)
     if not isinstance(payload, Mapping):
         raise ValueError("POD contract root must be a mapping")
     metadata = (

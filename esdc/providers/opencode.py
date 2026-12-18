@@ -9,11 +9,13 @@ injected on every request it makes.
 
 import os
 import uuid
+from contextlib import closing
 from typing import Any
 
 from openai import OpenAI
 
 from esdc.providers.base import ProviderConfig
+from esdc.providers.metadata import metadata_timeout
 from esdc.providers.openai_compatible import OpenAICompatibleProvider
 
 _SESSION_ID = f"esdc-{uuid.uuid4().hex}"
@@ -157,12 +159,15 @@ class OpencodeProvider(OpenAICompatibleProvider):
                 base_url=base_url or cls.BASE_URL,
                 api_key=api_key or "none",
                 default_headers=cls._default_headers(),
+                timeout=metadata_timeout(),
+                max_retries=0,
             )
-            for m in client.models.list():
-                if m.id == model:
-                    ctx = cls._extract_context_length(m)
-                    if ctx > 0:
-                        return ctx
+            with closing(client):
+                for m in client.models.list():
+                    if m.id == model:
+                        ctx = cls._extract_context_length(m)
+                        if ctx > 0:
+                            return ctx
         except Exception:
             pass
         return 0

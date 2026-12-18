@@ -718,6 +718,9 @@ class TestOllamaListModelsHost:
             def list(self):
                 return TestOllamaListModelsHost._listing(["glm-ocr", "llama3.2"])
 
+            def close(self):
+                pass
+
         with patch.object(ollama, "Client", _RecordingClient):
             models = OllamaProvider.list_models("http://gpu-box:11434")
 
@@ -729,16 +732,13 @@ class TestOllamaListModelsHost:
 
         from esdc.providers.ollama import OllamaProvider
 
-        calls: list[str] = []
-
-        def fake_list():
-            calls.append("default_list")
-            return TestOllamaListModelsHost._listing(["llama3.2"])
-
-        with patch.object(ollama, "list", fake_list):
+        with patch.object(ollama, "Client") as client:
+            client.return_value.list.return_value = self._listing(["llama3.2"])
             assert OllamaProvider.list_models() == ["llama3.2"]
 
-        assert calls == ["default_list"]
+        assert client.call_args.kwargs["host"] is None
+        assert client.call_args.kwargs["timeout"] > 0
+        client.return_value.close.assert_called_once_with()
 
     def test_remote_failure_returns_empty_and_never_reaches_local_host(self):
         import ollama
@@ -753,6 +753,9 @@ class TestOllamaListModelsHost:
 
             def list(self):
                 raise ConnectionError("remote host unreachable")
+
+            def close(self):
+                pass
 
         with patch.object(ollama, "Client", _FailingClient):
             assert OllamaProvider.list_models("http://gpu-box:11434") == []

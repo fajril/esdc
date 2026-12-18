@@ -294,7 +294,7 @@ DETAIL_COLUMNS: dict[str, dict[TableName, list[ViewColumn]]] = {
     },
 }
 
-_LIKE_SPECIAL_CHARS = re.compile(r"([%_])")
+_LIKE_SPECIAL_CHARS = re.compile(r"([%_\\])")
 
 
 def _escape_like(value: str) -> str:
@@ -432,7 +432,10 @@ def build_smart_query(
 
     detail = QUERY_TYPE_DETAIL[query_type]
     detail_cols = DETAIL_COLUMNS[detail][table]
-    group_by_cols = QUERY_TYPE_GROUP_BY[query_type]
+    group_by_cols = list(QUERY_TYPE_GROUP_BY[query_type] or ())
+    if report_years and len(report_years) > 1:
+        # Compare each WAP independently, including within a project class/stage.
+        group_by_cols.insert(0, "report_year")
     project_class_filter = QUERY_TYPE_PROJECT_CLASS[query_type]
 
     # Build aggregate expressions: SUM(vc.name) AS vc.alias_or_name
@@ -443,7 +446,7 @@ def build_smart_query(
         agg_parts.append(f"SUM({vc.name}) AS {alias}")
 
     # Determine SELECT and GROUP BY
-    if group_by_cols and "report_year" in group_by_cols:
+    if "report_year" in group_by_cols:
         # Multi-year comparison: report_year already in GROUP BY
         select_parts = list(group_by_cols) + agg_parts
         group_by_clause = f"GROUP BY {', '.join(group_by_cols)}"
@@ -453,9 +456,6 @@ def build_smart_query(
             list(group_by_cols) + ["MAX(report_year) AS report_year"] + agg_parts
         )
         group_by_clause = f"GROUP BY {', '.join(group_by_cols)}"
-    elif report_years and len(report_years) > 1:
-        select_parts = ["report_year"] + agg_parts
-        group_by_clause = "GROUP BY report_year"
     else:
         # Single aggregate result — add year for context
         select_parts = ["MAX(report_year) AS report_year"] + agg_parts
@@ -470,11 +470,13 @@ def build_smart_query(
 
     # Entity filter
     if filter_col and entity_name:
-        conditions.append(f"{filter_col} ILIKE ?")
+        conditions.append(f"{filter_col} ILIKE ? ESCAPE '\\'")
         params.append(_escape_like(entity_name))
 
     # Uncertainty filter
-    uncert_levels = UNCERTAINTY_MAP.get(uncertainty, UNCERTAINTY_MAP["P50"])
+    if uncertainty not in UNCERTAINTY_MAP:
+        raise ValueError(f"Invalid uncertainty: {uncertainty}")
+    uncert_levels = UNCERTAINTY_MAP[uncertainty]
     if len(uncert_levels) == 1:
         conditions.append("uncert_level = ?")
         params.append(uncert_levels[0])
@@ -502,7 +504,7 @@ def build_smart_query(
         if filter_col and entity_name:
             subquery = (
                 f"SELECT MAX(report_year) FROM {view_def.table_name} "
-                f"WHERE {filter_col} ILIKE ?"
+                f"WHERE {filter_col} ILIKE ? ESCAPE '\\'"
             )
             conditions.append(f"report_year = ({subquery})")
             params.append(_escape_like(entity_name))
@@ -518,7 +520,7 @@ def build_smart_query(
         sql += f"\n{group_by_clause}"
 
     if report_years and len(report_years) > 1:
-        sql += "\nORDER BY report_year"
+        sql += "\nORDER BY " + ", ".join(group_by_cols)
 
     return {
         "sql": sql,
@@ -597,7 +599,7 @@ def build_view_query(
 
     if like is not None and view_def.default_where_column is not None:
         where_col = where or view_def.default_where_column
-        conditions.append(f"{where_col} ILIKE ?")
+        conditions.append(f"{where_col} ILIKE ? ESCAPE '\\'")
         params.append(_escape_like(like))
 
     if years:

@@ -8,16 +8,18 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import duckdb
-import numpy as np
-from sklearn.cluster import DBSCAN
 
 from esdc.configs import Config
+from esdc.dbmanager import get_duckdb_connection, load_duckdb_extension
 
 logger = logging.getLogger(__name__)
+MAX_PAIR_DETAILS = 50
+MAX_CLUSTER_FIELDS = 10_000
 
 
 class SpatialResolver:
@@ -30,39 +32,21 @@ class SpatialResolver:
     """
 
     def __init__(self, db_path: Path | str | None = None) -> None:
-        """Initialize with DuckDB connection."""
+        """Keep just the database path; concurrent calls own separate readers."""
         if db_path is None:
             db_path = Config.get_db_file()
         self._db_path = Path(db_path)
-        self._conn: duckdb.DuckDBPyConnection | None = None
 
     def _get_connection(self) -> duckdb.DuckDBPyConnection:
-        """Get or create DuckDB connection with spatial extension loaded.
+        return get_duckdb_connection(self._db_path, read_only=True)
 
-        Includes health check to detect stale connections after DB file
-        replacement (e.g. during esdc fetch).
-        """
-        if self._conn is not None:
-            try:
-                self._conn.execute("SELECT 1")
-            except Exception:
-                logger.info("[Spatial] Stale connection detected, reconnecting")
-                with contextlib.suppress(Exception):
-                    self._conn.close()
-                self._conn = None
-
-        if self._conn is None:
-            self._conn = duckdb.connect(str(self._db_path), read_only=True)
-            with contextlib.suppress(Exception):
-                self._conn.execute("INSTALL spatial")
-            self._conn.execute("LOAD spatial")
-            with contextlib.suppress(Exception):
-                self._conn.execute("INSTALL vss")
-            self._conn.execute("LOAD vss")
-            logger.debug(
-                "[Spatial] DuckDB connection established with spatial + vss extensions"
-            )
-        return self._conn
+    @contextlib.contextmanager
+    def _reader(self, *, spatial: bool = False) -> Iterator[duckdb.DuckDBPyConnection]:
+        """Release the reader before formatting, clustering or returning a result."""
+        with contextlib.closing(self._get_connection()) as conn:
+            if spatial:
+                load_duckdb_extension(conn, "spatial")
+            yield conn
 
     def find_fields_near_field(
         self,
@@ -82,8 +66,6 @@ class SpatialResolver:
         Returns:
             Dict with status and list of nearby fields with distances
         """
-        conn = self._get_connection()
-
         wk_filter_ref = "AND wk_name ILIKE ?" if wk_name else ""
         wk_filter_cand = "AND p.wk_name ILIKE ?" if wk_name else ""
 
@@ -136,9 +118,10 @@ class SpatialResolver:
         cand_params = [f"%{wk_name}%"] if wk_name else []
 
         try:
-            result = conn.execute(
-                query, ref_params + cand_params + [radius_km, limit]
-            ).fetchall()
+            with self._reader(spatial=True) as conn:
+                result = conn.execute(
+                    query, ref_params + cand_params + [radius_km, limit]
+                ).fetchall()
 
             if not result:
                 return {
@@ -193,8 +176,6 @@ class SpatialResolver:
         Returns:
             Dict with status and list of fields
         """
-        conn = self._get_connection()
-
         query = """
             SELECT DISTINCT
                 field_id,
@@ -209,7 +190,8 @@ class SpatialResolver:
         """
 
         try:
-            result = conn.execute(query, [f"%{wk_name}%", limit]).fetchall()
+            with self._reader() as conn:
+                result = conn.execute(query, [f"%{wk_name}%", limit]).fetchall()
 
             fields = [
                 {
@@ -251,8 +233,6 @@ class SpatialResolver:
         Returns:
             Dict with distance in km
         """
-        conn = self._get_connection()
-
         wk_filter = "AND wk_name ILIKE ?" if wk_name else ""
 
         query = f"""
@@ -300,7 +280,8 @@ class SpatialResolver:
         params2 = [f"%{to_field}%"] + ([f"%{wk_name}%"] if wk_name else [])
 
         try:
-            result = conn.execute(query, params1 + params2).fetchone()
+            with self._reader() as conn:
+                result = conn.execute(query, params1 + params2).fetchone()
 
             if not result or result[0] is None or result[3] is None:
                 return {
@@ -345,8 +326,6 @@ class SpatialResolver:
         Returns:
             Dict with lat/long coordinates
         """
-        conn = self._get_connection()
-
         wk_filter = "AND wk_name ILIKE ?" if wk_name else ""
 
         query = f"""
@@ -367,7 +346,8 @@ class SpatialResolver:
         params = [f"%{field_name}%"] + ([f"%{wk_name}%"] if wk_name else [])
 
         try:
-            result = conn.execute(query, params).fetchone()
+            with self._reader() as conn:
+                result = conn.execute(query, params).fetchone()
 
             if not result:
                 return {
@@ -411,8 +391,6 @@ class SpatialResolver:
         Returns:
             Dict with status and list of nearby entities with distances
         """
-        conn = self._get_connection()
-
         if entity_type == "field":
             query = """
                 WITH reference AS (
@@ -480,7 +458,8 @@ class SpatialResolver:
             }
 
         try:
-            result = conn.execute(query, params).fetchall()
+            with self._reader(spatial=True) as conn:
+                result = conn.execute(query, params).fetchall()
 
             if not result:
                 return {
@@ -561,8 +540,6 @@ class SpatialResolver:
         Returns:
             Dict with status and list of clusters
         """
-        conn = self._get_connection()
-
         # Get all fields with coordinates
         query = """
             SELECT DISTINCT
@@ -574,10 +551,18 @@ class SpatialResolver:
             WHERE field_lat IS NOT NULL
                 AND field_long IS NOT NULL
             ORDER BY field_id
+            LIMIT ?
         """
 
         try:
-            result = conn.execute(query).fetchall()
+            with self._reader() as conn:
+                result = conn.execute(query, [MAX_CLUSTER_FIELDS + 1]).fetchall()
+
+            if len(result) > MAX_CLUSTER_FIELDS:
+                return {
+                    "status": "error",
+                    "message": f"Too many fields. Maximum: {MAX_CLUSTER_FIELDS}",
+                }
 
             if not result or len(result) < min_cluster_size:
                 return {
@@ -587,13 +572,8 @@ class SpatialResolver:
                     "unclustered": [],
                 }
 
-            # Limit check - prevent memory issues with very large datasets
-            MAX_FIELDS = 10000  # noqa: N806
-            if len(result) > MAX_FIELDS:
-                return {
-                    "status": "error",
-                    "message": f"Too many fields ({len(result)}). Maximum supported: {MAX_FIELDS}",  # noqa: E501
-                }
+            import numpy as np
+            from sklearn.cluster import DBSCAN
 
             # Build field data
             fields_data = [
@@ -698,8 +678,6 @@ class SpatialResolver:
         Returns:
             Dict with status and list of adjacent working areas with distances
         """
-        conn = self._get_connection()
-
         query = """
             WITH reference AS (
                 SELECT DISTINCT
@@ -740,9 +718,10 @@ class SpatialResolver:
         """
 
         try:
-            result = conn.execute(
-                query, [f"%{wk_name}%", max_distance_km, limit]
-            ).fetchall()
+            with self._reader(spatial=True) as conn:
+                result = conn.execute(
+                    query, [f"%{wk_name}%", max_distance_km, limit]
+                ).fetchall()
 
             if not result:
                 return {
@@ -783,8 +762,8 @@ class SpatialResolver:
     ) -> dict[str, Any]:
         """Calculate average distance between multiple fields.
 
-        Computes pairwise distances between all fields and returns
-        statistics (average, min, max).
+        Statistics cover every unique pair. The detail list includes at most
+        MAX_PAIR_DETAILS pairs in field name and coordinate order.
 
         Args:
             field_names: List of field names to calculate distances between
@@ -798,80 +777,64 @@ class SpatialResolver:
                 "message": "At least 2 field names are required",
             }
 
-        conn = self._get_connection()
-
-        where_clauses = " OR ".join(["field_name ILIKE ?" for _ in field_names])
-        query = f"""
-            SELECT DISTINCT
-                field_name,
-                field_lat,
-                field_long
-            FROM project_resources
-            WHERE ({where_clauses})
-                AND field_lat IS NOT NULL
-                AND field_long IS NOT NULL
+        # Preserve distinct (name, lat, long) points and ILIKE pattern matching.
+        # min(struct, n) keeps only the first n pairs, ordered by their IDs,
+        # while aggregating all distances (rounded before averaging as before).
+        query = """
+            WITH matched AS (
+                SELECT DISTINCT field_name, field_lat, field_long
+                FROM project_resources
+                SEMI JOIN unnest(?::VARCHAR[]) AS names(pattern)
+                    ON field_name ILIKE names.pattern
+                WHERE field_lat IS NOT NULL AND field_long IS NOT NULL
+            ), fields AS (
+                SELECT row_number() OVER (
+                           ORDER BY field_name, field_lat, field_long
+                       ) AS id,
+                       field_name,
+                       ST_Point(field_lat, field_long)::POINT_2D AS geom
+                FROM matched
+            ), pairs AS (
+                SELECT a.id AS i, b.id AS j,
+                       round(ST_Distance_Spheroid(a.geom, b.geom) / 1000.0, 2) AS km
+                FROM fields a JOIN fields b ON a.id < b.id
+            )
+            SELECT (SELECT list(field_name ORDER BY id) FROM fields),
+                   count(*), avg(km), min(km), max(km),
+                   min(struct_pack(i := i, j := j, km := km), ?)
+            FROM pairs
         """
 
         try:
-            result = conn.execute(query, field_names).fetchall()
-
-            if len(result) < 2:
+            with self._reader(spatial=True) as conn:
+                result = conn.execute(query, [field_names, MAX_PAIR_DETAILS]).fetchone()
+            if not result or not result[1]:
                 return {
                     "status": "not_found",
                     "message": f"Could not find at least 2 fields from: {field_names}",
                 }
 
-            fields = [
-                {"field_name": row[0], "lat": row[1], "long": row[2]} for row in result
-            ]
-
-            # Calculate pairwise distances
-            pairwise_distances = []
-            for i, field1 in enumerate(fields):
-                for field2 in fields[i + 1 :]:
-                    dist_query = """
-                        SELECT ST_Distance_Spheroid(
-                            ST_Point(?, ?)::POINT_2D,
-                            ST_Point(?, ?)::POINT_2D
-                        ) / 1000.0 as distance_km
-                    """
-                    dist_result = conn.execute(
-                        dist_query,
-                        [field1["lat"], field1["long"], field2["lat"], field2["long"]],
-                    ).fetchone()
-
-                    if dist_result:
-                        distance = round(dist_result[0], 2)
-                        pairwise_distances.append(
-                            {
-                                "from": field1["field_name"],
-                                "to": field2["field_name"],
-                                "distance_km": distance,
-                            }
-                        )
-
-            if not pairwise_distances:
-                return {
-                    "status": "error",
-                    "message": "Could not calculate distances between fields",
+            fields, pair_count, avg_distance, min_distance, max_distance, pairs = result
+            pairwise_distances = [
+                {
+                    "from": fields[pair["i"] - 1],
+                    "to": fields[pair["j"] - 1],
+                    "distance_km": pair["km"],
                 }
-
-            # Calculate statistics
-            distances = [d["distance_km"] for d in pairwise_distances]
-            avg_distance = sum(distances) / len(distances)
-            min_distance = min(distances)
-            max_distance = max(distances)
+                for pair in pairs
+            ]
 
             return {
                 "status": "success",
                 "field_count": len(fields),
-                "fields": [f["field_name"] for f in fields],
+                "fields": fields,
                 "pairwise_distances": pairwise_distances,
+                "pairwise_distances_truncated": len(pairwise_distances) < pair_count,
                 "statistics": {
                     "average_distance_km": round(avg_distance, 2),
                     "min_distance_km": min_distance,
                     "max_distance_km": max_distance,
-                    "pair_count": len(pairwise_distances),
+                    "pair_count": pair_count,
                 },
             }
 
@@ -883,7 +846,4 @@ class SpatialResolver:
             }
 
     def close(self) -> None:
-        """Close database connection."""
-        if self._conn:
-            self._conn.close()
-            self._conn = None
+        """Compatibility hook: each query already closes its own reader."""

@@ -4,6 +4,8 @@ import ast
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 from esdc.config_wizard import (
     _prompt_for_config_value,
     _short_test_message,
@@ -15,6 +17,8 @@ from esdc.configs import (
     KEY_DESCRIPTIONS,
     TASK_SECTIONS,
 )
+
+pytestmark = pytest.mark.usefixtures("isolated_config")
 
 
 class TestPromptForConfigValue:

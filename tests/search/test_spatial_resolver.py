@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import contextlib
+from itertools import combinations
 from pathlib import Path
 
 import duckdb
 import pytest
 
-from esdc.search.spatial_resolver import SpatialResolver
+from esdc.dbmanager import load_duckdb_extension
+from esdc.search.spatial_resolver import MAX_PAIR_DETAILS, SpatialResolver
 
 pytestmark = pytest.mark.integration
 
@@ -20,9 +21,7 @@ def mock_spatial_db(tmp_path: Path) -> Path:
     conn = duckdb.connect(str(db_path))
 
     # Load spatial extension
-    with contextlib.suppress(Exception):
-        conn.execute("INSTALL spatial")
-    conn.execute("LOAD spatial")
+    load_duckdb_extension(conn, "spatial")
 
     # Create table with test data
     # Using real Indonesian oil field coordinates
@@ -371,6 +370,71 @@ class TestCalculateAverageDistance:
         assert stats["average_distance_km"] > 0
         assert stats["min_distance_km"] <= stats["max_distance_km"]
         assert stats["pair_count"] == 3
+        assert result["pairwise_distances_truncated"] is False
+
+    def test_single_join_preserves_matches_and_distinct_points(
+        self, mock_spatial_db: Path, mocker
+    ) -> None:
+        with duckdb.connect(str(mock_spatial_db)) as writer:
+            writer.execute("""
+                INSERT INTO project_resources (field_id, field_name, field_lat, field_long)
+                VALUES ('dup', 'Duri', 1.7167, 101.4500),
+                       ('other', 'Duri', 1.5, 101.25),
+                       ('missing', 'Duri South', NULL, 101.45)
+            """)
+        resolver = SpatialResolver(db_path=mock_spatial_db)
+        conn = resolver._get_connection()
+        spy = mocker.Mock(wraps=conn)
+        mocker.patch.object(resolver, "_get_connection", return_value=spy)
+        result = resolver.calculate_average_distance(["duri%", "DuRi", "Rokan"])
+        assert result["status"] == "success"
+        assert result["fields"] == ["Duri", "Duri", "Rokan"]
+        assert result["statistics"]["pair_count"] == 3
+        queries = [
+            c.args[0] for c in spy.execute.call_args_list if "SELECT" in c.args[0]
+        ]
+        assert len(queries) == 1
+        assert "ST_Distance_Spheroid" in queries[0]
+        spy.close.assert_called_once()
+        with pytest.raises(duckdb.ConnectionException):
+            conn.execute("SELECT 1")
+
+    def test_truncation_preserves_statistics_over_all_4950_pairs(
+        self, mock_spatial_db: Path
+    ) -> None:
+        # Points on the equator, 0.01 degrees apart on the WGS84 ellipsoid.
+        with duckdb.connect(str(mock_spatial_db)) as writer:
+            writer.execute("""
+                INSERT INTO project_resources (field_id, field_name, field_lat, field_long)
+                SELECT 'ID' || i, printf('Point%02d', i), 0, i / 100.0
+                FROM range(100) t(i)
+            """)
+        resolver = SpatialResolver(db_path=mock_spatial_db)
+        result = resolver.calculate_average_distance(["Point%", "point01"])
+        assert result["status"] == "success"
+        assert result["field_count"] == 100
+        assert result["pairwise_distances_truncated"] is True
+        distances = [
+            round(1.1131949079327357 * (j - i), 2)
+            for i, j in combinations(range(100), 2)
+        ]
+        assert result["statistics"] == {
+            "pair_count": 4950,
+            "average_distance_km": round(sum(distances) / len(distances), 2),
+            "min_distance_km": min(distances),
+            "max_distance_km": max(distances),
+        }
+        assert result["pairwise_distances"] == [
+            {"from": "Point00", "to": f"Point{i + 1:02d}", "distance_km": km}
+            for i, km in enumerate(distances[:MAX_PAIR_DETAILS])
+        ]
+        # A still-live resolver does not block the next writer.
+        with duckdb.connect(str(mock_spatial_db)) as writer:
+            writer.execute(
+                "DELETE FROM project_resources WHERE field_name LIKE 'Point%'"
+            )
+        after_delete = resolver.calculate_average_distance(["Point%", "Point01"])
+        assert after_delete["status"] == "not_found"
 
     def test_calculate_average_distance_single_field(
         self, mock_spatial_db: Path
@@ -614,18 +678,14 @@ class TestClusteringLargeFieldSets:
             )
         """)
 
-        # Create more than 10000 fields
-        test_data = []
-        for i in range(10001):
-            lat = 1.0 + (i * 0.0001)
-            long = 101.0 + (i * 0.0001)
-            test_data.append(
-                (f"F{i:05d}", f"Field{i}", lat, long, f"WK{i}", f"WK{i}", lat, long)
-            )
-
-        conn.executemany(
-            "INSERT INTO project_resources VALUES (?, ?, ?, ?, ?, ?, ?, ?)", test_data
-        )
+        # One transaction: per-row autocommit dominates the actual limit check.
+        conn.execute("""
+            INSERT INTO project_resources
+            SELECT printf('F%05d', i), 'Field' || i,
+                   1.0 + i * 0.0001, 101.0 + i * 0.0001,
+                   'WK' || i, 'WK' || i, 1.0 + i * 0.0001, 101.0 + i * 0.0001
+            FROM range(10001) AS fields(i)
+        """)
         conn.close()
 
         resolver = SpatialResolver(db_path=db_path)

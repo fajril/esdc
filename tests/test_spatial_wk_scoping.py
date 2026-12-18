@@ -2,9 +2,33 @@
 
 from unittest.mock import MagicMock, patch
 
+import duckdb
 from pydantic import BaseModel
 
 from esdc.search.spatial_resolver import SpatialResolver
+
+
+def test_failed_spatial_load_releases_reader(tmp_path, mocker):
+    db = tmp_path / "spatial.db"
+    with duckdb.connect(str(db)) as writer:
+        writer.execute(
+            "CREATE TABLE project_resources AS SELECT 'Duri' AS field_name, "
+            "'D1' AS field_id, 1.5 AS field_lat, 101 AS field_long, 'Rokan' AS wk_name"
+        )
+    resolver = SpatialResolver(db)
+    load = mocker.patch(
+        "esdc.search.spatial_resolver.load_duckdb_extension",
+        side_effect=duckdb.IOException("spatial unavailable"),
+    )
+    result = resolver.calculate_average_distance(["Duri", "Minas"])
+    assert result["status"] == "error"
+    assert "spatial unavailable" in result["message"]
+    with duckdb.connect(str(db)) as writer:
+        writer.execute("UPDATE project_resources SET field_lat = 2.5")
+    # Standard coordinate lookup needs no spatial extension.
+    assert resolver.get_field_coordinates("Duri")["latitude"] == 2.5
+    load.assert_called_once()
+    duckdb.connect(str(db)).close()
 
 
 class TestSpatialResolverWKScoped:
@@ -19,7 +43,6 @@ class TestSpatialResolverWKScoped:
         mock_conn.return_value.close = MagicMock()
 
         resolver = SpatialResolver()
-        resolver._conn = mock_conn.return_value
 
         result = resolver.find_fields_near_field(
             field_name="Tambora",
@@ -41,7 +64,6 @@ class TestSpatialResolverWKScoped:
         mock_conn.return_value.close = MagicMock()
 
         resolver = SpatialResolver()
-        resolver._conn = mock_conn.return_value
 
         result = resolver.find_fields_near_field(
             field_name="Duri",
@@ -67,7 +89,6 @@ class TestSpatialResolverWKScoped:
         mock_conn.return_value.close = MagicMock()
 
         resolver = SpatialResolver()
-        resolver._conn = mock_conn.return_value
 
         result = resolver.calculate_distance(
             from_field="Tambora",
@@ -98,7 +119,6 @@ class TestSpatialResolverWKScoped:
         mock_conn.return_value.close = MagicMock()
 
         resolver = SpatialResolver()
-        resolver._conn = mock_conn.return_value
 
         result = resolver.calculate_distance(
             from_field="Duri",
@@ -123,7 +143,6 @@ class TestSpatialResolverWKScoped:
         mock_conn.return_value.close = MagicMock()
 
         resolver = SpatialResolver()
-        resolver._conn = mock_conn.return_value
 
         result = resolver.get_field_coordinates(
             field_name="Tambora",
@@ -144,7 +163,6 @@ class TestSpatialResolverWKScoped:
         mock_conn.return_value.close = MagicMock()
 
         resolver = SpatialResolver()
-        resolver._conn = mock_conn.return_value
 
         result = resolver.get_field_coordinates(field_name="Duri")
 

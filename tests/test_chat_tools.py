@@ -97,7 +97,10 @@ def test_execute_sql_reports_missing_spatial_extension(
     monkeypatch.setenv("ESDC_CONFIG_DIR", str(tmp_path / "config"))
     reset_sql_cache()
 
-    def unavailable_connection(_: str | None = None) -> duckdb.DuckDBPyConnection:
+    def unavailable_connection(
+        _: str | None = None, *, isolated: bool = False
+    ) -> duckdb.DuckDBPyConnection:
+        assert not isolated
         raise duckdb.Error("Spatial extension unavailable")
 
     monkeypatch.setattr("esdc.chat.tools.get_db_connection", unavailable_connection)

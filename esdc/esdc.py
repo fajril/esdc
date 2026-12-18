@@ -45,9 +45,8 @@ from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Annotated, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
-import pandas as pd
 import requests
 import rich
 import typer
@@ -88,6 +87,7 @@ from esdc.commands.pod import upgrade_pod_economics_command  # noqa: E402
 from esdc.commands.spatial import spatial_app  # noqa: E402
 from esdc.configs import Config  # noqa: E402
 from esdc.console import console  # noqa: E402
+from esdc.data_cache import bump_data_revision
 from esdc.dbmanager import (  # noqa: E402
     get_duckdb_connection,
     load_data_to_db,
@@ -104,14 +104,6 @@ from esdc.fetching import (
     save_payload_atomically,
     spool_timeseries,
     validate_timeseries_header,
-)
-from esdc.loaders import (  # noqa: E402
-    LoadSchemaError,
-    SpreadsheetLoadError,
-    copy_pod_schema_template,
-    generate_schema_template_from_excel,
-    load_excel_to_duckdb,
-    print_load_result,
 )
 from esdc.pod_registry.api_context import read_pod_api_context  # noqa: E402
 from esdc.pod_registry.api_import import (  # noqa: E402
@@ -146,14 +138,10 @@ from esdc.source_publication import (
     committed_pod_source_generation,
     get_fetch_publication_status,
 )
-from esdc.summarizer import (  # noqa: E402
-    SummaryDependencyError,
-    SummaryLookupError,
-    _strategic_summary_text,
-    get_resource_summary,
-    summarize_resources,
-)
 from esdc.validate import ValidationResult, run_validation
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 TABLES: tuple[TableName, TableName] = (
     TableName.PROJECT_RESOURCES,
@@ -262,6 +250,13 @@ def schema_command(
     ] = False,
 ) -> None:
     """Generate and inspect spreadsheet schemas and POD workbook templates."""
+    from esdc.loaders import (
+        LoadSchemaError,
+        SpreadsheetLoadError,
+        copy_pod_schema_template,
+        generate_schema_template_from_excel,
+    )
+
     if schema_pod:
         try:
             destination = copy_pod_schema_template(
@@ -525,6 +520,13 @@ def load(
             if batch is not None:
                 batch.cleanup_staging()
 
+    from esdc.loaders import (
+        LoadSchemaError,
+        SpreadsheetLoadError,
+        load_excel_to_duckdb,
+        print_load_result,
+    )
+
     try:
         schema_path = schema
         assert schema_path is not None
@@ -576,6 +578,8 @@ def summarize(
     ] = None,
 ) -> None:
     """Generate LLM executive summaries for Eureka resource dashboards."""
+    from esdc.summarizer import SummaryDependencyError, summarize_resources
+
     if year is None:
         typer.echo("Error: --year is required.")
         raise typer.Exit(1) from None
@@ -629,6 +633,8 @@ def summary(
     ] = False,
 ) -> None:
     """Show a generated executive summary."""
+    from esdc.summarizer import SummaryLookupError, get_resource_summary
+
     if year is None:
         typer.echo("Error: --year is required.")
         raise typer.Exit(1) from None
@@ -658,6 +664,8 @@ def _format_summary_for_cli(data: dict) -> str:
     lines: list[str] = []
 
     if data.get("source_level") == "strategic_analysis":
+        from esdc.summarizer import _strategic_summary_text
+
         summary_text = _strategic_summary_text(summary_data).strip()
         if summary_text:
             lines.append(summary_text)
@@ -750,8 +758,8 @@ def fetch(
         "--no-reindex",
         help=(
             "Skip rebuilding FTS and B-tree indexes after loading data. "
-            "By default, indexes are rebuilt automatically so ILIKE text "
-            "searches work correctly for the newly-fetched data."
+            "Rebuild before running token searches on the new data. "
+            "Exact ILIKE searches do not use the FTS index."
         ),
     ),
     year: Annotated[
@@ -767,7 +775,7 @@ def fetch(
     """Fetch data from ESDC and optionally load into the database.
 
     By default, downloads data and loads it into the database, then
-    rebuilds FTS/B-tree indexes so ILIKE text searches work correctly.
+    refreshes the full-text search and B-tree indexes.
     Use --no-reindex to skip index rebuilding after loading.
     Use --no-reload to download and save data without loading into the database.
     Use --year to fetch and update specific year(s) for both resources and
@@ -1135,6 +1143,7 @@ def _generate_embeddings(embed_backend: str | None = None) -> None:
         console.print("[dim]Semantic search will not be available[/dim]")
     finally:
         resolver.close()
+        bump_data_revision(db_path)
 
 
 _V2_POD_SHOW_TABLES = frozenset(
@@ -1164,7 +1173,7 @@ def _show_v2_pod_table(
     search: str | None,
     years: list[int] | None,
     columns: list[str] | str,
-) -> pd.DataFrame | None:
+) -> "pd.DataFrame | None":
     """Query a published v2 POD object after checking its current schema."""
     conn = get_duckdb_connection(Config.get_db_file(), read_only=True)
     try:
@@ -1294,6 +1303,8 @@ def show(
             columns=columns_splitted,
         )
     if df is not None:
+        import pandas as pd
+
         pd.options.display.float_format = "{:,.2f}".format
         formatted_df = df.map(lambda x: f"{x:<,.2f}" if isinstance(x, float) else x)
         formatted_table = tabulate(
@@ -2092,7 +2103,7 @@ def load_esdc_data(
         those years using append mode.
     reindex : bool
         If True (default), rebuild FTS and B-tree indexes after loading data.
-        This ensures ILIKE text searches work correctly for the newly-fetched data.
+        This refreshes token search. Exact ILIKE filters work independently.
         Set to False to skip reindexing (e.g. via --no-reindex).
     """
     selected_years = None if years is None else tuple(sorted(set(years)))
@@ -2574,10 +2585,10 @@ def chat():
         )
         return
 
-    from esdc.chat.app import ESDCChatApp
+    from esdc.chat.app import ESDCChatApp, chat_logging
 
-    app_ = ESDCChatApp()
-    app_.run()
+    with chat_logging():
+        ESDCChatApp().run()
 
 
 def _print_cache_subsection(name: str, stats: dict[str, Any]) -> None:
@@ -2878,7 +2889,7 @@ def _status_index_report(verify: bool) -> None:
 
 
 def _status_cache_report() -> None:
-    """Print SQL/tool/JSON cache diagnostics and last invalidation time."""
+    """Print persisted SQL/tool diagnostics shared with live workers."""
     rich.print()
     rich.print("[bold]Cache:[/bold]")
     cache_dir = Config.get_cache_dir()
@@ -2887,27 +2898,12 @@ def _status_cache_report() -> None:
     try:
         from esdc.chat.tools import get_sql_cache_stats, get_tool_cache_stats
         from esdc.dbmanager import get_last_cache_invalidation
-        from esdc.server.cache import get_cache_stats
 
         sql_stats = get_sql_cache_stats()
         tool_stats = get_tool_cache_stats()
-        json_stats = get_cache_stats()
 
         _print_cache_subsection("SQL Results Cache", sql_stats)
         _print_cache_subsection("Tool Results Cache", tool_stats)
-
-        # JSON cache
-        rich.print()
-        rich.print("  [bold]JSON Parsing Cache (RAM):[/bold]")
-        rich.print(
-            f"      Entries: {json_stats['json_cache_size']} /"
-            f" {json_stats['json_cache_max']}"
-        )
-        _print_hit_rate(
-            json_stats.get("json_cache_hits", 0),
-            json_stats.get("json_cache_misses", 0),
-        )
-        rich.print("      Note: In-memory only, resets on restart")
 
         # Last invalidated
         last_invalidated = get_last_cache_invalidation()
@@ -3191,7 +3187,7 @@ def status_corpus_cmd() -> None:
 
 @status_app.command(name="cache")
 def status_cache_cmd() -> None:
-    """SQL/tool/JSON cache stats, last invalidated."""
+    """Persistent SQL/tool cache stats and last invalidation time."""
     _status_cache_report()
 
 
@@ -3216,7 +3212,9 @@ def eureka(
 def serve(
     port: int = typer.Option(3334, "--port", "-p", help="Server port"),
     host: str = typer.Option("0.0.0.0", "--host", "-h", help="Server host"),
-    log_level: str = typer.Option("info", "--log-level", help="Uvicorn log level"),
+    log_level: str | None = typer.Option(
+        None, "--log-level", help="Override the application and Uvicorn log level."
+    ),
 ) -> None:
     """Start OpenAI-compatible API server.
 
@@ -3226,12 +3224,10 @@ def serve(
     Args:
         port: Port to run the server on (default: 3334)
         host: Host to bind the server to (default: 0.0.0.0)
-        log_level: Uvicorn log level (default: info)
+        log_level: Defaults to the server logging configuration.
     """
     from esdc.server.app import run_server
 
-    rich.print(f"[bold green]Starting ESDC server on http://{host}:{port}[/bold green]")
-    rich.print(f"[dim]API documentation available at http://{host}:{port}/docs[/dim]")
     run_server(host=host, port=port, log_level=log_level)
 
 

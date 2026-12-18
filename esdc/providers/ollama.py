@@ -3,6 +3,7 @@
 # Standard library
 import logging
 import time
+from contextlib import closing
 from typing import Any
 
 # Third-party
@@ -15,8 +16,28 @@ from esdc.providers.base import (
     ProviderConfig,
     _extract_model_info,
 )
+from esdc.providers.metadata import active_build, metadata_timeout
 
 logger = logging.getLogger(__name__)
+
+
+def _merge_client_options(
+    kwargs: dict[str, Any], auth_headers: dict[str, str] | None = None
+) -> None:
+    """Merge shared headers and timeouts with per-transport overrides."""
+    shared = dict(kwargs.pop("client_kwargs", None) or {})
+    if shared.get("headers") or auth_headers:
+        shared["headers"] = {**(shared.get("headers") or {}), **(auth_headers or {})}
+    kwargs["client_kwargs"] = shared or None
+    for key in ("sync_client_kwargs", "async_client_kwargs"):
+        options = {"timeout": shared.get("timeout", 120), **(kwargs.get(key) or {})}
+        if "headers" in options:
+            options["headers"] = {
+                **(shared.get("headers") or {}),
+                **(options["headers"] or {}),
+                **(auth_headers or {}),
+            }
+        kwargs[key] = options
 
 
 class OllamaProvider(Provider):
@@ -61,21 +82,18 @@ class OllamaProvider(Provider):
     def list_models(cls, base_url: str | None = None, **kwargs: Any) -> list[str]:
         """List available models from Ollama server.
 
-        With an explicit ``base_url`` the request goes to that host through
-        ``ollama.Client(host=base_url)``; without it the existing default
-        ``ollama_list()`` path is used. A failed remote lookup returns an empty
-        list and never falls back to the local host.
+        Use the selected host or the SDK default (including OLLAMA_HOST).
+        A failed remote lookup never falls back to the local host.
         """
         try:
             import ollama
-            from ollama import list as ollama_list
 
             logger.debug("[INFERENCE] ollama_list_models | base_url=%s", base_url)
             list_start = time.perf_counter()
 
-            result = (
-                ollama.Client(host=base_url).list() if base_url else ollama_list()
-            )
+            client = ollama.Client(host=base_url or None, timeout=metadata_timeout())
+            with closing(client):
+                result = client.list()
 
             elapsed_ms = (time.perf_counter() - list_start) * 1000
             models = [m.model for m in result.models if m.model is not None]
@@ -125,7 +143,9 @@ class OllamaProvider(Provider):
         try:
             import ollama
 
-            client = ollama.Client(host=base_url or cls.DEFAULT_BASE_URL)
+            client = ollama.Client(
+                host=base_url or cls.DEFAULT_BASE_URL, timeout=metadata_timeout()
+            )
 
             logger.debug(
                 "[INFERENCE] ollama_show_model | model=%s | base_url=%s",
@@ -134,7 +154,8 @@ class OllamaProvider(Provider):
             )
             show_start = time.perf_counter()
 
-            info = client.show(model)
+            with closing(client):
+                info = client.show(model)
 
             show_elapsed_ms = (time.perf_counter() - show_start) * 1000
             logger.debug(
@@ -144,8 +165,6 @@ class OllamaProvider(Provider):
             )
 
             model_info = _extract_model_info(info)
-            logger.debug(f"📊 Model info for {model}: {model_info}")
-
             for key, value in model_info.items():
                 if key.endswith(".context_length") and isinstance(value, (int, float)):
                     logger.info(
@@ -156,8 +175,11 @@ class OllamaProvider(Provider):
             logger.warning(f"⚠️ No context_length found in model_info for {model}")
 
         except Exception as e:
-            logger.warning(f"⚠️ Failed to fetch context length from API: {e}")
+            logger.warning("Context length lookup failed: %s", type(e).__name__)
 
+        if active_build.get() is not None:
+            # The server caches misses for a shorter period than discoveries.
+            return 0
         fallback = cls.get_context_length(model)
         logger.warning(
             f"⚠️ Using fallback context length: {model} = {fallback:,} tokens"
@@ -167,16 +189,20 @@ class OllamaProvider(Provider):
     @classmethod
     def get_default_model(cls, base_url: str | None = None, **kwargs: Any) -> str:
         """Get default model, preferring code-capable models."""
-        models = cls.list_models(base_url)
-        if not models:
-            return cls.DEFAULT_MODEL
 
-        for preferred in cls.CODE_CAPABLE_MODELS:
-            for m in models:
-                if preferred.lower() in m.lower():
-                    return m
+        def select() -> str:
+            models = cls.list_models(base_url)
+            for preferred in cls.CODE_CAPABLE_MODELS:
+                for m in models:
+                    if preferred.lower() in m.lower():
+                        return m
+            return models[0] if models else ""
 
-        return models[0] if models else cls.DEFAULT_MODEL
+        build = active_build.get()
+        if build is None:
+            return select() or cls.DEFAULT_MODEL
+        model = build.discover(("ollama-default", base_url), select)
+        return model if isinstance(model, str) and model else cls.DEFAULT_MODEL
 
     @classmethod
     def is_configured(cls, config: ProviderConfig) -> bool:
@@ -209,6 +235,7 @@ class OllamaProvider(Provider):
             **kwargs: Additional keyword arguments passed to ChatOllama.
         """
         _ = config  # consumed — prevents leak into ChatOllama kwargs
+        kwargs.pop("api_key", None)
         if not model:
             model = cls.get_default_model(base_url)
 
@@ -219,12 +246,11 @@ class OllamaProvider(Provider):
         else:
             kwargs["reasoning"] = True
 
+        _merge_client_options(kwargs)
         llm = ChatOllama(
             model=model,
             base_url=base_url or cls.DEFAULT_BASE_URL,
             temperature=temperature,
-            sync_client_kwargs={"timeout": 120},
-            async_client_kwargs={"timeout": 120},
             **kwargs,
         )
         setattr(  # noqa: B010

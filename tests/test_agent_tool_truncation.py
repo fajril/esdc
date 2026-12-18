@@ -15,10 +15,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 
 from esdc.chat.agent import MAX_TOOL_RESULT_CHARS, create_agent
 
-TRUNCATION_NOTICE = (
-    f"\n\n[Result truncated to first {MAX_TOOL_RESULT_CHARS} characters "
-    "for context efficiency]"
-)
+TRUNCATION_NOTICE = "\n\n[Result truncated; narrow the query for details.]"
 
 
 @tool("Entity Resolver")
@@ -94,11 +91,17 @@ async def _tool_message(count: int) -> ToolMessage:
 )
 async def test_tool_node_truncates_only_above_the_limit(count: int, truncated: bool):
     """`tool_node` truncates the observation it hands back to the LLM."""
-    content = str((await _tool_message(count)).content)
+    result = await _tool_message(count)
+    content = str(result.content)
 
     if truncated:
         # The tool returned more than the limit, so tool_node must have cut it.
-        assert content == "x" * MAX_TOOL_RESULT_CHARS + TRUNCATION_NOTICE
+        assert (
+            content
+            == "x" * (MAX_TOOL_RESULT_CHARS - len(TRUNCATION_NOTICE))
+            + TRUNCATION_NOTICE
+        )
+        assert result.artifact["client_result"] == "x" * count
     else:
         # The tool returned exactly what the stub produced: nothing was cut.
         assert content == "x" * count

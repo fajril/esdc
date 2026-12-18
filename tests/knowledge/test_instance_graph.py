@@ -696,7 +696,8 @@ def test_invalidation_waits_for_a_query_in_progress(
     mgr = InstanceGraphManager(sqlite_path=learned_sqlite)
     assert mgr.is_available() is True
     connection = mgr._conn
-    original_execute = mgr._execute_cypher
+    assert mgr._search is not None
+    original_find = mgr._search.find
 
     executing = threading.Event()
     releaser = threading.Event()
@@ -706,7 +707,7 @@ def test_invalidation_waits_for_a_query_in_progress(
     invalidation_result: list[bool] = []
     query_result: list[list[dict[str, Any]]] = []
 
-    def execute(cypher: str) -> list[list[Any]]:
+    def find(table: str, text: str, top_k: int) -> list[dict[str, Any]]:
         if not executing.is_set():
             observations["connection_while_executing"] = mgr._conn
             executing.set()
@@ -716,7 +717,7 @@ def test_invalidation_waits_for_a_query_in_progress(
                     "the invalidation never reached the lifecycle lock"
                 )
             observations["connection_after_invalidation_attempt"] = mgr._conn
-        return original_execute(cypher)
+        return original_find(table, text, top_k)
 
     def invalidator() -> None:
         if not executing.wait(10.0):
@@ -752,7 +753,7 @@ def test_invalidation_waits_for_a_query_in_progress(
     def searcher() -> None:
         query_result.append(mgr.find(PROJECT_DURI_NAME, entity_type="project"))
 
-    monkeypatch.setattr(mgr, "_execute_cypher", execute)
+    monkeypatch.setattr(mgr._search, "find", find)
 
     query_thread = threading.Thread(target=searcher, name="query-in-progress")
     invalidator_thread = threading.Thread(target=invalidator, name="invalidator")
